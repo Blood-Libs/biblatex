@@ -1,0 +1,569 @@
+/// Serializers for UTF-8 BibLaTeX, classic ASCII BibTeX (with LaTeX escapes),
+/// and direct RFC 8259 CSL-JSON export (Pandoc / Zotero / Typst).
+namespace biblatex
+
+/// Serializes a chunk slice into a `{...}`-delimited BibLaTeX field value (UTF-8 clean).
+/// Preserves `{Verbatim}` case-protection double-bracing and `$Math$` untouched.
+pub fn chunks_to_biblatex_string(chunks: [SpannedChunk], is_verbatim: bool) -> str {
+    let res: str = "{"
+    let extra_brace: bool = false
+
+    for sc in chunks {
+        match sc.v {
+            .Verbatim(s) => {
+                if !extra_brace {
+                    res.push_byte('{')
+                    extra_brace = true
+                }
+                res.push(escape_biblatex_text(s, is_verbatim))
+            }
+            .Normal(s) => {
+                if extra_brace {
+                    res.push_byte('}')
+                    extra_brace = false
+                }
+                res.push(escape_biblatex_text(s, is_verbatim))
+            }
+            .Math(s) => {
+                if extra_brace {
+                    res.push_byte('}')
+                    extra_brace = false
+                }
+                res.push_byte('$')
+                res.push(s)
+                res.push_byte('$')
+            }
+        }
+    }
+
+    if extra_brace {
+        res.push("}}")
+    } else {
+        res.push_byte('}')
+    }
+    res
+}
+
+/// Serializes a chunk slice into a classic ASCII BibTeX field value using LaTeX escapes
+/// for non-ASCII diacritics, ligatures, and typographic punctuation.
+pub fn chunks_to_bibtex_string(chunks: [SpannedChunk], is_verbatim: bool) -> str {
+    let res: str = "{"
+    let extra_brace: bool = false
+
+    for sc in chunks {
+        match sc.v {
+            .Verbatim(s) => {
+                if !extra_brace {
+                    res.push_byte('{')
+                    extra_brace = true
+                }
+                res.push(encode_latex_text_opt(s, is_verbatim))
+            }
+            .Normal(s) => {
+                if extra_brace {
+                    res.push_byte('}')
+                    extra_brace = false
+                }
+                res.push(encode_latex_text_opt(s, is_verbatim))
+            }
+            .Math(s) => {
+                if extra_brace {
+                    res.push_byte('}')
+                    extra_brace = false
+                }
+                res.push_byte('$')
+                res.push(s)
+                res.push_byte('$')
+            }
+        }
+    }
+
+    if extra_brace {
+        res.push("}}")
+    } else {
+        res.push_byte('}')
+    }
+    res
+}
+
+/// Insertion-sorts `(key, formatted_value)` pairs by field key in ascending lexicographical order.
+priv fn sort_rendered_fields(mut rows: Vec<(str, str)>) {
+    let n: u64 = rows.len()
+    if n <= 1u64 {
+        return ()
+    }
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 && rows[j - 1u64].0 > rows[j].0 {
+            let tmp: (str, str) = rows[j - 1u64].clone()
+            rows[j - 1u64] = rows[j].clone()
+            rows[j] = move tmp
+            j -= 1u64
+        }
+    }
+}
+
+/// Serializes one `Entry` into UTF-8 BibLaTeX syntax with deterministic sorted field order.
+pub fn entry_to_biblatex_string(entry: Entry) -> str {
+    let ty: EntryType = entry.entry_type.to_biblatex()
+    let rows: Vec<(str, str)> = Vec.with_capacity< (str, str) >(entry.fields.len())
+
+    for f in entry.fields {
+        let mapped_key: str = if f.key == "journal" {
+            "journaltitle"
+        } else if f.key == "address" {
+            "location"
+        } else if f.key == "school" {
+            "institution"
+        } else {
+            f.key.clone()
+        }
+        let val: str = chunks_to_biblatex_string(f.chunks, is_verbatim_field(mapped_key))
+        rows.push((move mapped_key, move val))
+    }
+
+    sort_rendered_fields(mut rows)
+
+    let out: str = "@${ty.as_str()}{${entry.key},\n"
+    for row in rows {
+        out.push(row.0)
+        out.push(" = ")
+        out.push(row.1)
+        out.push(",\n")
+    }
+    out.push_byte('}')
+    out
+}
+
+/// Serializes one `Entry` into classic ASCII-escaped BibTeX syntax.
+/// Expands `date` into `year` / `month` / `day` (and `endyear`/`endmonth`/`endday` for ranges)
+/// and maps BibLaTeX field names (`journaltitle` -> `journal`, `location` -> `address`,
+/// `institution` -> `school` for theses).
+pub fn entry_to_bibtex_string(entry: Entry) -> str {
+    let ty: EntryType = entry.entry_type.to_bibtex()
+    let is_thesis: bool = ty is .PhdThesis | .MastersThesis
+    let rows: Vec<(str, str)> = Vec.with_capacity< (str, str) >(entry.fields.len() + 2u64)
+
+    for f in entry.fields {
+        if f.key == "date" {
+            let parsed_date: Option<Permissive<Date>> = try {
+                .Some(entry.date()?)
+            } catch {
+                RetrievalError.Missing(_) => .None,
+                RetrievalError.TypeError(_) => .None,
+            }
+            if parsed_date is .Some(.Typed(d)) {
+                for pair in d.to_fieldset() {
+                    rows.push((pair.0.clone(), "{${pair.1}}"))
+                }
+                continue
+            }
+        }
+
+        let mapped_key: str = if f.key == "journaltitle" {
+            "journal"
+        } else if f.key == "location" {
+            "address"
+        } else if f.key == "institution" && is_thesis {
+            "school"
+        } else {
+            f.key.clone()
+        }
+        let val: str = chunks_to_bibtex_string(f.chunks, is_verbatim_field(mapped_key))
+        rows.push((move mapped_key, move val))
+    }
+
+    sort_rendered_fields(mut rows)
+
+    let out: str = "@${ty.as_str()}{${entry.key},\n"
+    for row in rows {
+        out.push(row.0)
+        out.push(" = ")
+        out.push(row.1)
+        out.push(",\n")
+    }
+    out.push_byte('}')
+    out
+}
+
+/// Escapes `"` and `\` inside a `@preamble{"..."}` literal.
+priv fn escape_preamble_quoted(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+/// Serializes an entire `Bibliography` into UTF-8 BibLaTeX syntax.
+pub fn bibliography_to_biblatex_string(bib: Bibliography) -> str {
+    let out: str = ""
+    let first: bool = true
+
+    for pre in bib.preamble {
+        if !first {
+            out.push_byte('\n')
+        }
+        out.push("@preamble{\"")
+        out.push(escape_preamble_quoted(pre))
+        out.push("\"}\n")
+        first = false
+    }
+
+    for entry in bib.entries {
+        if !first {
+            out.push_byte('\n')
+        }
+        out.push(entry_to_biblatex_string(entry))
+        out.push_byte('\n')
+        first = false
+    }
+    out
+}
+
+/// Serializes an entire `Bibliography` into classic ASCII-escaped BibTeX syntax.
+pub fn bibliography_to_bibtex_string(bib: Bibliography) -> str {
+    let out: str = ""
+    let first: bool = true
+
+    for pre in bib.preamble {
+        if !first {
+            out.push_byte('\n')
+        }
+        out.push("@preamble{\"")
+        out.push(escape_preamble_quoted(pre))
+        out.push("\"}\n")
+        first = false
+    }
+
+    for entry in bib.entries {
+        if !first {
+            out.push_byte('\n')
+        }
+        out.push(entry_to_bibtex_string(entry))
+        out.push_byte('\n')
+        first = false
+    }
+    out
+}
+
+// ---- CSL-JSON 1.0.2 export via std.json.Writer ----
+
+/// Writes a CSL-JSON array of name objects for a `PersonList`.
+priv fn write_csl_person_list(mut w: std.json.Writer, field: str, list: PersonList) {
+    if list.people.is_empty() {
+        return ()
+    }
+    w.key(field)
+    w.begin_array()
+    for p in list.people {
+        w.begin_object()
+        let is_literal: bool = p.given_name.len() == 0u64
+            && p.prefix.len() == 0u64
+            && p.suffix.len() == 0u64
+            && p.name.contains(" ")
+        if is_literal {
+            w.field_str("literal", p.name)
+        } else {
+            if p.name.len() > 0u64 {
+                w.field_str("family", p.name)
+            }
+            if p.given_name.len() > 0u64 {
+                w.field_str("given", p.given_name)
+            }
+            if p.prefix.len() > 0u64 {
+                w.field_str("non-dropping-particle", p.prefix)
+            }
+            if p.suffix.len() > 0u64 {
+                w.field_str("suffix", p.suffix)
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Writes one `[year, month?, day?]` array inside CSL-JSON `date-parts`.
+priv fn write_csl_datetime_parts(mut w: std.json.Writer, dt: Datetime) {
+    w.begin_array()
+    w.i64(dt.year.to_i64())
+    if dt.month is .Some(m) {
+        w.u64(m.to_u64())
+        if dt.day is .Some(d) {
+            w.u64(d.to_u64())
+        }
+    }
+    w.end_array()
+}
+
+/// Writes a CSL-JSON date-variable object (`{"date-parts": [[...]], "circa"?: true}` or `{"literal": ...}`).
+priv fn write_csl_date(mut w: std.json.Writer, field: str, pd: Permissive<Date>) {
+    w.key(field)
+    w.begin_object()
+    match pd {
+        .Typed(d) => {
+            w.key("date-parts")
+            w.begin_array()
+            match d.value {
+                .At(dt) | .After(dt) | .Before(dt) => {
+                    write_csl_datetime_parts(mut w, dt)
+                }
+                .Between(start, end) => {
+                    write_csl_datetime_parts(mut w, start)
+                    write_csl_datetime_parts(mut w, end)
+                }
+            }
+            w.end_array()
+            if d.approximate || d.uncertain {
+                w.field_bool("circa", true)
+            }
+        }
+        .Chunks(cs) => {
+            w.field_str("literal", format_verbatim(cs))
+        }
+    }
+    w.end_object()
+}
+
+/// Writes a single `Entry` as a CSL-JSON 1.0.2 object into `w`.
+priv fn write_csl_entry(mut w: std.json.Writer, entry: Entry) {
+    w.begin_object()
+    w.field_str("id", entry.key)
+    w.field_str("type", entry.entry_type.to_csl_type())
+
+    // Title & subtitle
+    if entry.get("title") is .Some(tc) {
+        let full_title: str = format_verbatim(tc)
+        if entry.get("subtitle") is .Some(sc) {
+            let sub: str = format_verbatim(sc)
+            if sub.len() > 0u64 {
+                full_title.push(": ")
+                full_title.push(sub)
+            }
+        }
+        w.field_str("title", full_title)
+    }
+    if entry.get("shorttitle") is .Some(stc) {
+        w.field_str("title-short", format_verbatim(stc))
+    }
+
+    // Authors, editors, translators
+    if entry.get("author") is .Some(ac) {
+        write_csl_person_list(mut w, "author", parse_person_list(ac))
+    }
+    if entry.get("editor") is .Some(ec) {
+        write_csl_person_list(mut w, "editor", parse_person_list(ec))
+    }
+    if entry.get("translator") is .Some(trc) {
+        write_csl_person_list(mut w, "translator", parse_person_list(trc))
+    }
+
+    // Container title (journaltitle / journal / booktitle)
+    let container_opt: Option<str> = match entry.get("journaltitle") {
+        .Some(c) => .Some(format_verbatim(c)),
+        .None => match entry.get("journal") {
+            .Some(c) => .Some(format_verbatim(c)),
+            .None => match entry.get("booktitle") {
+                .Some(c) => .Some(format_verbatim(c)),
+                .None => .None,
+            },
+        },
+    }
+    if container_opt is .Some(ct) {
+        w.field_str("container-title", ct)
+    }
+    if entry.get("shortjournal") is .Some(sjc) {
+        w.field_str("container-title-short", format_verbatim(sjc))
+    }
+    if entry.get("series") is .Some(sec) {
+        w.field_str("collection-title", format_verbatim(sec))
+    }
+
+    // Dates
+    let issued_opt: Option<Permissive<Date>> = try {
+        .Some(entry.date()?)
+    } catch {
+        RetrievalError.Missing(_) => .None,
+        RetrievalError.TypeError(_) => .None,
+    }
+    if issued_opt is .Some(pd) {
+        write_csl_date(mut w, "issued", pd)
+    }
+
+    let accessed_opt: Option<Permissive<Date>> = try {
+        .Some(entry.url_date()?)
+    } catch {
+        RetrievalError.Missing(_) => .None,
+        RetrievalError.TypeError(_) => .None,
+    }
+    if accessed_opt is .Some(ud) {
+        write_csl_date(mut w, "accessed", ud)
+    }
+
+    let orig_opt: Option<Permissive<Date>> = try {
+        .Some(entry.orig_date()?)
+    } catch {
+        RetrievalError.Missing(_) => .None,
+        RetrievalError.TypeError(_) => .None,
+    }
+    if orig_opt is .Some(od) {
+        write_csl_date(mut w, "original-date", od)
+    }
+
+    // Locators & numbering
+    if entry.get("volume") is .Some(vc) {
+        w.field_str("volume", format_verbatim(vc))
+    }
+    if entry.get("volumes") is .Some(vsc) {
+        w.field_str("number-of-volumes", format_verbatim(vsc))
+    }
+    if entry.get("number") is .Some(nc) {
+        w.field_str("issue", format_verbatim(nc))
+    } else if entry.get("issue") is .Some(ic) {
+        w.field_str("issue", format_verbatim(ic))
+    }
+    if entry.get("pages") is .Some(pc) {
+        let p_str: str = try {
+            parse_page_ranges(pc)?.to_csl_string()
+        } catch {
+            TypeError { .. } => format_verbatim(pc)
+        }
+        w.field_str("page", p_str)
+    }
+    if entry.get("edition") is .Some(edc) {
+        w.field_str("edition", format_verbatim(edc))
+    }
+    if entry.get("chapter") is .Some(chc) {
+        w.field_str("chapter-number", format_verbatim(chc))
+    }
+
+    // Publisher & place
+    let pub_opt: Option<str> = match entry.get("publisher") {
+        .Some(pc) => {
+            let list: Vec<Vec<SpannedChunk>> = parse_chunk_list(pc)
+            let joined: str = ""
+            let n: u64 = list.len()
+            for i in 0u64..n {
+                if i > 0u64 { joined.push("; ") }
+                joined.push(format_verbatim(list[i]))
+            }
+            .Some(move joined)
+        }
+        .None => match entry.get("institution") {
+            .Some(ic) => .Some(format_verbatim(ic)),
+            .None => match entry.get("school") {
+                .Some(sc) => .Some(format_verbatim(sc)),
+                .None => match entry.get("organization") {
+                    .Some(oc) => .Some(format_verbatim(oc)),
+                    .None => .None,
+                },
+            },
+        },
+    }
+    if pub_opt is .Some(pstr) {
+        w.field_str("publisher", pstr)
+    }
+
+    let place_opt: Option<str> = match entry.get("location") {
+        .Some(lc) => .Some(format_verbatim(lc)),
+        .None => match entry.get("address") {
+            .Some(ac) => .Some(format_verbatim(ac)),
+            .None => .None,
+        },
+    }
+    if place_opt is .Some(pl) {
+        w.field_str("publisher-place", pl)
+    }
+
+    if entry.get("eventtitle") is .Some(etc) {
+        w.field_str("event-title", format_verbatim(etc))
+    }
+    if entry.get("venue") is .Some(vnc) {
+        w.field_str("event-place", format_verbatim(vnc))
+    }
+
+    // Identifiers
+    if entry.get("doi") is .Some(dc) {
+        w.field_str("DOI", format_verbatim(dc))
+    }
+    if entry.get("url") is .Some(uc) {
+        w.field_str("URL", format_verbatim(uc))
+    }
+    if entry.get("isbn") is .Some(isbc) {
+        w.field_str("ISBN", format_verbatim(isbc))
+    }
+    if entry.get("issn") is .Some(issc) {
+        w.field_str("ISSN", format_verbatim(issc))
+    }
+
+    // Descriptive fields
+    if entry.get("abstract") is .Some(abc) {
+        w.field_str("abstract", format_verbatim(abc))
+    }
+    if entry.get("note") is .Some(ntc) {
+        w.field_str("note", format_verbatim(ntc))
+    }
+    if entry.get("keywords") is .Some(kwc) {
+        w.field_str("keyword", format_verbatim(kwc))
+    }
+    if entry.get("version") is .Some(vrc) {
+        w.field_str("version", format_verbatim(vrc))
+    }
+    if entry.get("type") is .Some(tyc) {
+        w.field_str("genre", format_verbatim(tyc))
+    }
+
+    // Language (prefer BCP-47 tag when recognized)
+    if entry.get("langid") is .Some(lic) {
+        let lang_str: str = match parse_permissive_language(lic) {
+            .Typed(lang) => lang.bcp47(),
+            .Chunks(cs) => format_verbatim(cs),
+        }
+        w.field_str("language", lang_str)
+    } else if entry.get("language") is .Some(lgc) {
+        let langs: Vec<Permissive<Language>> = parse_languages(lgc)
+        if langs.len() > 0u64 {
+            let lang_str: str = match langs[0u64] {
+                .Typed(lang) => lang.bcp47(),
+                .Chunks(cs) => format_verbatim(cs),
+            }
+            w.field_str("language", lang_str)
+        }
+    }
+
+    w.end_object()
+}
+
+/// Exports a single `Entry` as a compact RFC 8259 CSL-JSON object.
+pub fn entry_to_csl_json(entry: Entry) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    write_csl_entry(mut w, entry)
+    w.finish()
+}
+
+/// Exports an entire `Bibliography` as a compact RFC 8259 CSL-JSON array of items.
+pub fn bibliography_to_csl_json(bib: Bibliography) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(bib.entries.len() * 256u64 + 16u64)
+    w.begin_array()
+    for entry in bib.entries {
+        write_csl_entry(mut w, entry)
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Exports an entire `Bibliography` as pretty-printed RFC 8259 CSL-JSON.
+pub fn bibliography_to_csl_json_pretty(bib: Bibliography) -> str {
+    let compact: str = bibliography_to_csl_json(bib)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+}

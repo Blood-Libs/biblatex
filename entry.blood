@@ -1,0 +1,1067 @@
+/// Rich `Entry` and `Bibliography` models with HashDoS-safe `std.SecureMap` indexing,
+/// typed BibLaTeX/BibTeX field accessors, validation (`verify`), and `crossref`/`xdata` resolution.
+namespace biblatex
+
+/// One stored field inside an `Entry`.
+@derive(Eq, Show)
+pub struct FieldEntry {
+    pub key: str,
+    pub chunks: Vec<SpannedChunk>,
+}
+
+/// A parsed bibliography entry holding its citation key, `EntryType`, and chunk fields.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str,
+    pub entry_type: EntryType,
+    pub fields: Vec<FieldEntry>,
+}
+
+/// Creates a new, empty `Entry`.
+pub fn Entry.new(key: str, move entry_type: EntryType) -> Entry {
+    Entry {
+        key: key.clone(),
+        entry_type,
+        fields: Vec.new<FieldEntry>(),
+    }
+}
+
+/// Finds the index of field `key` (ASCII case-insensitive) inside `e.fields`.
+priv fn Entry.find_field_idx(e: Entry, key: str) -> Option<u64> {
+    let n: u64 = e.fields.len()
+    for i in 0u64..n {
+        if std.text.eq_ignore_ascii_case(e.fields[i].key, key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a zero-copy borrowed view of the chunks for `key` (case-insensitive), or `.None`.
+pub fn Entry.get(e: Entry, key: str) -> Option<[SpannedChunk]> {
+    match e.find_field_idx(key) {
+        .Some(i) => .Some(e.fields[i].chunks.view_of()),
+        .None => .None,
+    }
+}
+
+/// Returns a cloned `Vec<SpannedChunk>` for `key` (case-insensitive), or `.None`.
+pub fn Entry.get_cloned(e: Entry, key: str) -> Option<Vec<SpannedChunk>> {
+    match e.find_field_idx(key) {
+        .Some(i) => .Some(e.fields[i].chunks.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns `.Some(chunks)` only if field `key` exists and has non-empty text.
+pub fn Entry.get_non_empty(e: Entry, key: str) -> Option<[SpannedChunk]> {
+    match e.get(key) {
+        .Some(chunks) => {
+            if chunks.len() > 0u64 {
+                .Some(chunks)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns true iff `e` contains a field named `key` (case-insensitive).
+@inline
+pub fn Entry.contains(e: Entry, key: str) -> bool {
+    e.find_field_idx(key).is_some()
+}
+
+/// Returns the plain verbatim text of field `key`, or `.None` if absent.
+pub fn Entry.get_text(e: Entry, key: str) -> Option<str> {
+    match e.get(key) {
+        .Some(chunks) => .Some(format_verbatim(chunks)),
+        .None => .None,
+    }
+}
+
+/// Returns the sentence-cased text of field `key`, or `.None` if absent.
+pub fn Entry.get_sentence(e: Entry, key: str) -> Option<str> {
+    match e.get(key) {
+        .Some(chunks) => .Some(format_sentence(chunks)),
+        .None => .None,
+    }
+}
+
+/// Sets (or replaces) field `key` with `chunks`, normalizing `key` to lowercase ASCII.
+pub fn Entry.set(mut e: Entry, key: str, move chunks: Vec<SpannedChunk>) {
+    let norm: str = normalize_field_key(key)
+    match e.find_field_idx(norm) {
+        .Some(i) => {
+            e.fields[i].chunks = move chunks
+        }
+        .None => {
+            e.fields.push(FieldEntry { key: norm, chunks })
+        }
+    }
+}
+
+/// Convenience helper setting field `key` to a single `Chunk.Normal(text)`.
+pub fn Entry.set_text(mut e: Entry, key: str, text: str) {
+    e.set(key, [normal_chunk(text.clone())])
+}
+
+/// Removes field `key` (case-insensitive), returning its chunks if present.
+pub fn Entry.remove(mut e: Entry, key: str) -> Option<Vec<SpannedChunk>> {
+    let idx: u64 = match e.find_field_idx(key) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let removed: Vec<SpannedChunk> = e.fields[idx].chunks.clone()
+    let n: u64 = e.fields.len()
+    let next: Vec<FieldEntry> = Vec.with_capacity<FieldEntry>(n - 1u64)
+    for i in 0u64..n {
+        if i != idx {
+            next.push(e.fields[i].clone())
+        }
+    }
+    e.fields = move next
+    .Some(removed)
+}
+
+/// Lists all field names currently set on `e`.
+pub fn Entry.field_names(e: Entry) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(e.fields.len())
+    for f in e.fields {
+        out.push(f.key.clone())
+    }
+    out
+}
+
+/// Helper: retrieves field `key` or fails with `RetrievalError.Missing(key)`.
+priv fn Entry.require_chunks(e: Entry, key: str) -> Vec<SpannedChunk> fails { RetrievalError } {
+    match e.get_cloned(key) {
+        .Some(c) => c,
+        .None => fail .Missing(key.clone()),
+    }
+}
+
+/// Helper: retrieves `primary` or falls back to `alias`.
+priv fn Entry.require_alias(e: Entry, primary: str, alias: str) -> Vec<SpannedChunk> fails { RetrievalError } {
+    match e.get_cloned(primary) {
+        .Some(c) => c,
+        .None => match e.get_cloned(alias) {
+            .Some(c2) => c2,
+            .None => fail .Missing(primary.clone()),
+        },
+    }
+}
+
+/// Helper: retrieves a person list field by name.
+priv fn Entry.get_person_list(e: Entry, key: str) -> PersonList fails { RetrievalError } {
+    match e.get(key) {
+        .Some(chunks) => parse_person_list(chunks),
+        .None => fail .Missing(key.clone()),
+    }
+}
+
+// ---- Typed person accessors ----
+
+/// Gets the `author` field as a `PersonList`.
+pub fn Entry.author(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("author")? }
+
+/// Sets the `author` field from a `PersonList`.
+pub fn Entry.set_author(mut e: Entry, list: PersonList) { e.set("author", person_list_to_chunks(list)) }
+
+/// Gets the `translator` field as a `PersonList`.
+pub fn Entry.translator(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("translator")? }
+
+/// Gets the `bookauthor` field as a `PersonList`.
+pub fn Entry.book_author(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("bookauthor")? }
+
+/// Gets the `afterword` field as a `PersonList`.
+pub fn Entry.afterword(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("afterword")? }
+
+/// Gets the `annotator` field as a `PersonList`.
+pub fn Entry.annotator(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("annotator")? }
+
+/// Gets the `commentator` field as a `PersonList`.
+pub fn Entry.commentator(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("commentator")? }
+
+/// Gets the `foreword` field as a `PersonList`.
+pub fn Entry.foreword(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("foreword")? }
+
+/// Gets the `holder` field as a `PersonList`.
+pub fn Entry.holder(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("holder")? }
+
+/// Gets the `introduction` field as a `PersonList`.
+pub fn Entry.introduction(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("introduction")? }
+
+/// Gets the `shortauthor` field as a `PersonList`.
+pub fn Entry.short_author(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("shortauthor")? }
+
+/// Gets the `shorteditor` field as a `PersonList`.
+pub fn Entry.short_editor(e: Entry) -> PersonList fails { RetrievalError } { e.get_person_list("shorteditor")? }
+
+/// Gets `editor` and `editora`..`editorc` paired with their `editortype`..`editorctype` roles.
+pub fn Entry.editors(e: Entry) -> Vec<(PersonList, EditorType)> {
+    let out: Vec<(PersonList, EditorType)> = Vec.new<(PersonList, EditorType)>()
+    let pairs: [(str, str); 4] = [
+        ("editor", "editortype"),
+        ("editora", "editoratype"),
+        ("editorb", "editorbtype"),
+        ("editorc", "editorctype"),
+    ]
+    for p in pairs {
+        if e.get(p.0) is .Some(name_chunks) {
+            let people: PersonList = parse_person_list(name_chunks)
+            let role: EditorType = match e.get(p.1) {
+                .Some(rc) => parse_editor_type(rc),
+                .None => .Editor,
+            }
+            out.push((people, role))
+        }
+    }
+    out
+}
+
+// ---- Typed text/chunk accessors ----
+
+/// Gets the `title` chunks.
+pub fn Entry.title(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("title")? }
+
+/// Gets the `subtitle` chunks.
+pub fn Entry.subtitle(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("subtitle")? }
+
+/// Gets the `shorttitle` chunks.
+pub fn Entry.short_title(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("shorttitle")? }
+
+/// Gets the `titleaddon` chunks.
+pub fn Entry.title_addon(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("titleaddon")? }
+
+/// Gets the `booktitle` chunks.
+pub fn Entry.book_title(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("booktitle")? }
+
+/// Gets the `booksubtitle` chunks.
+pub fn Entry.book_subtitle(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("booksubtitle")? }
+
+/// Gets the `maintitle` chunks.
+pub fn Entry.main_title(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("maintitle")? }
+
+/// Gets `journal` falling back to `journaltitle`.
+pub fn Entry.journal(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("journal", "journaltitle")? }
+
+/// Gets `journaltitle` falling back to `journal`.
+pub fn Entry.journal_title(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("journaltitle", "journal")? }
+
+/// Gets `journalsubtitle` chunks.
+pub fn Entry.journal_subtitle(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("journalsubtitle")? }
+
+/// Gets `shortjournal` chunks.
+pub fn Entry.short_journal(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("shortjournal")? }
+
+/// Gets `location` falling back to `address`.
+pub fn Entry.location(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("location", "address")? }
+
+/// Gets `address` falling back to `location`.
+pub fn Entry.address(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("address", "location")? }
+
+/// Gets `school` falling back to `institution`.
+pub fn Entry.school(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("school", "institution")? }
+
+/// Gets `institution` falling back to `school`.
+pub fn Entry.institution(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("institution", "school")? }
+
+/// Gets `publisher` as an `and`-separated list of chunk sequences.
+pub fn Entry.publisher(e: Entry) -> Vec<Vec<SpannedChunk>> fails { RetrievalError } {
+    match e.get("publisher") {
+        .Some(c) => parse_chunk_list(c),
+        .None => fail .Missing("publisher"),
+    }
+}
+
+/// Gets `organization` as an `and`-separated list of chunk sequences.
+pub fn Entry.organization(e: Entry) -> Vec<Vec<SpannedChunk>> fails { RetrievalError } {
+    match e.get("organization") {
+        .Some(c) => parse_chunk_list(c),
+        .None => fail .Missing("organization"),
+    }
+}
+
+/// Gets `series` chunks.
+pub fn Entry.series(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("series")? }
+
+/// Gets `chapter` chunks.
+pub fn Entry.chapter(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("chapter")? }
+
+/// Gets `number` chunks.
+pub fn Entry.number(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("number")? }
+
+/// Gets `issue` chunks.
+pub fn Entry.issue(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("issue")? }
+
+/// Gets `howpublished` chunks.
+pub fn Entry.how_published(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("howpublished")? }
+
+/// Gets `note` chunks.
+pub fn Entry.note(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("note")? }
+
+/// Gets `addendum` chunks.
+pub fn Entry.addendum(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("addendum")? }
+
+/// Gets `annotation` falling back to `annote`.
+pub fn Entry.annotation(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_alias("annotation", "annote")? }
+
+/// Gets `abstract` chunks.
+pub fn Entry.abstract_chunks(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("abstract")? }
+
+/// Gets `abstract` as plain text.
+pub fn Entry.abstract_text(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("abstract")?) }
+
+/// Gets `venue` chunks.
+pub fn Entry.venue(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("venue")? }
+
+/// Gets `eventtitle` chunks.
+pub fn Entry.eventtitle(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("eventtitle")? }
+
+/// Gets `version` chunks.
+pub fn Entry.version(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("version")? }
+
+/// Gets `pagetotal` chunks.
+pub fn Entry.page_total(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("pagetotal")? }
+
+/// Gets `isbn` as a string.
+pub fn Entry.isbn(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("isbn")?) }
+
+/// Gets `issn` as a string.
+pub fn Entry.issn(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("issn")?) }
+
+/// Gets `url` as a verbatim string.
+pub fn Entry.url(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("url")?) }
+
+/// Gets `doi` as a verbatim string.
+pub fn Entry.doi(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("doi")?) }
+
+/// Gets `eprint` as a verbatim string.
+pub fn Entry.eprint(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("eprint")?) }
+
+/// Gets `eprinttype` falling back to `archiveprefix`.
+pub fn Entry.eprint_type(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("eprinttype", "archiveprefix")?) }
+
+/// Gets `eprintclass` falling back to `primaryclass`.
+pub fn Entry.eprint_class(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("eprintclass", "primaryclass")?) }
+
+/// Gets `file` falling back to `pdf`.
+pub fn Entry.file(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("file", "pdf")?) }
+
+/// Gets `type` as a string.
+pub fn Entry.entry_type_field(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("type")?) }
+
+/// Gets `keywords` split on commas.
+pub fn Entry.keywords(e: Entry) -> Vec<str> fails { RetrievalError } {
+    match e.get("keywords") {
+        .Some(c) => parse_string_list(c),
+        .None => fail .Missing("keywords"),
+    }
+}
+
+/// Gets `ids` citation key aliases split on commas.
+pub fn Entry.ids(e: Entry) -> Vec<str> {
+    match e.get("ids") {
+        .Some(c) => parse_string_list(c),
+        .None => Vec.new<str>(),
+    }
+}
+
+/// Gets semantic parent keys referenced by `crossref` and `xref`.
+pub fn Entry.parents(e: Entry) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if e.get("crossref") is .Some(c) {
+        let k: str = trim_ws_view(format_verbatim(c)).to_owned()
+        if k.len() > 0u64 {
+            out.push(move k)
+        }
+    }
+    if e.get("xref") is .Some(xc) {
+        for x in parse_string_list(xc) {
+            if x.len() > 0u64 {
+                out.push(x.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---- Strongly typed numeric / range / enum / date accessors ----
+
+/// Gets `pages` as `Permissive<PageRanges>`.
+pub fn Entry.pages(e: Entry) -> Permissive<PageRanges> fails { RetrievalError } {
+    match e.get("pages") {
+        .Some(c) => try {
+            .Typed(parse_page_ranges(c)?)
+        } catch {
+            TypeError { .. } => .Chunks(c.to_vec())
+        },
+        .None => fail .Missing("pages"),
+    }
+}
+
+/// Gets `volume` as `Permissive<i64>` (supports integers and Roman numerals).
+pub fn Entry.volume(e: Entry) -> Permissive<i64> fails { RetrievalError } {
+    match e.get("volume") {
+        .Some(c) => try {
+            .Typed(parse_i64(c)?)
+        } catch {
+            TypeError { .. } => .Chunks(c.to_vec())
+        },
+        .None => fail .Missing("volume"),
+    }
+}
+
+/// Gets `edition` as `Permissive<i64>` (supports integers, Roman numerals, or text like `"2nd ed."`).
+pub fn Entry.edition(e: Entry) -> Permissive<i64> fails { RetrievalError } {
+    match e.get("edition") {
+        .Some(c) => try {
+            .Typed(parse_i64(c)?)
+        } catch {
+            TypeError { .. } => .Chunks(c.to_vec())
+        },
+        .None => fail .Missing("edition"),
+    }
+}
+
+/// Gets `volumes` as a strict `i64`.
+pub fn Entry.volumes(e: Entry) -> i64 fails { RetrievalError } {
+    match e.get("volumes") {
+        .Some(c) => try {
+            parse_i64(c)?
+        } catch {
+            TypeError { span, kind } => fail .TypeError(TypeError.new(span, kind))
+        },
+        .None => fail .Missing("volumes"),
+    }
+}
+
+/// Gets `pagination` as `Pagination`.
+pub fn Entry.pagination(e: Entry) -> Pagination fails { RetrievalError } {
+    match e.get("pagination") {
+        .Some(c) => try {
+            parse_pagination(c)?
+        } catch {
+            TypeError { span, kind } => fail .TypeError(TypeError.new(span, kind))
+        },
+        .None => fail .Missing("pagination"),
+    }
+}
+
+/// Gets `bookpagination` as `Pagination`.
+pub fn Entry.book_pagination(e: Entry) -> Pagination fails { RetrievalError } {
+    match e.get("bookpagination") {
+        .Some(c) => try {
+            parse_pagination(c)?
+        } catch {
+            TypeError { span, kind } => fail .TypeError(TypeError.new(span, kind))
+        },
+        .None => fail .Missing("bookpagination"),
+    }
+}
+
+/// Gets `gender` as `Gender`.
+pub fn Entry.gender(e: Entry) -> Gender fails { RetrievalError } {
+    match e.get("gender") {
+        .Some(c) => try {
+            parse_gender(c)?
+        } catch {
+            TypeError { span, kind } => fail .TypeError(TypeError.new(span, kind))
+        },
+        .None => fail .Missing("gender"),
+    }
+}
+
+/// Gets `langid` as `Permissive<Language>`.
+pub fn Entry.langid(e: Entry) -> Permissive<Language> fails { RetrievalError } {
+    match e.get("langid") {
+        .Some(c) => parse_permissive_language(c),
+        .None => fail .Missing("langid"),
+    }
+}
+
+/// Gets `language` as an `and`-separated list of `Permissive<Language>`.
+pub fn Entry.language(e: Entry) -> Vec<Permissive<Language>> fails { RetrievalError } {
+    match e.get("language") {
+        .Some(c) => parse_languages(c),
+        .None => fail .Missing("language"),
+    }
+}
+
+/// Shared logic for `date`, `urldate`, `origdate`, and `eventdate` (with `year`/`month`/`day` fallback).
+priv fn Entry.get_prefixed_date(
+    e: Entry,
+    prefix: str,
+) -> Permissive<Date> fails { RetrievalError } {
+    let date_field: str = if prefix.len() == 0u64 { "date" } else { "${prefix}date" }
+    let year_field: str = if prefix.len() == 0u64 { "year" } else { "${prefix}year" }
+    let month_field: str = if prefix.len() == 0u64 { "month" } else { "${prefix}month" }
+    let day_field: str = if prefix.len() == 0u64 { "day" } else { "${prefix}day" }
+
+    if e.get(date_field) is .Some(chunks) {
+        return try {
+            .Typed(Date.parse(chunks)?)
+        } catch {
+            TypeError { .. } => .Chunks(chunks.to_vec())
+        }
+    }
+
+    let year_chunks: [SpannedChunk] = match e.get(year_field) {
+        .Some(yc) => yc,
+        .None => fail .Missing(year_field),
+    }
+    let month_opt: Option<[SpannedChunk]> = e.get(month_field)
+    let day_opt: Option<[SpannedChunk]> = e.get(day_field)
+
+    try {
+        let d: Date = Date.parse_three_fields(year_chunks, month_opt, day_opt)?
+        .Typed(d)
+    } catch {
+        TypeError { span, kind } => {
+            if kind == .InvalidFormat && month_opt.is_none() && day_opt.is_none() {
+                .Chunks(year_chunks.to_vec())
+            } else {
+                fail .TypeError(TypeError.new(span, kind))
+            }
+        }
+    }
+}
+
+/// Gets `date` (falling back to `year` + optional `month` + optional `day`).
+pub fn Entry.date(e: Entry) -> Permissive<Date> fails { RetrievalError } {
+    e.get_prefixed_date("")?
+}
+
+/// Sets `date`, clearing legacy `year`, `month`, and `day` fields.
+pub fn Entry.set_date(mut e: Entry, d: Permissive<Date>) {
+    let chunks: Vec<SpannedChunk> = match d {
+        .Typed(dt) => dt.to_chunks(),
+        .Chunks(cs) => cs.clone(),
+    }
+    e.set("date", move chunks)
+    let _ = e.remove("year")
+    let _ = e.remove("month")
+    let _ = e.remove("day")
+}
+
+/// Gets `urldate` (falling back to `urlyear`/`urlmonth`/`urlday`).
+pub fn Entry.url_date(e: Entry) -> Permissive<Date> fails { RetrievalError } {
+    e.get_prefixed_date("url")?
+}
+
+/// Gets `origdate` (falling back to `origyear`/`origmonth`/`origday`).
+pub fn Entry.orig_date(e: Entry) -> Permissive<Date> fails { RetrievalError } {
+    e.get_prefixed_date("orig")?
+}
+
+/// Gets `eventdate` (falling back to `eventyear`/`eventmonth`/`eventday`).
+pub fn Entry.event_date(e: Entry) -> Permissive<Date> fails { RetrievalError } {
+    e.get_prefixed_date("event")?
+}
+
+/// Checks whether `e` meets the required/forbidden/typed-field rules for its `EntryType`.
+pub fn Entry.verify(e: Entry) -> Report {
+    let reqs: Requirements = e.entry_type.requirements()
+    let missing: Vec<str> = Vec.new<str>()
+    let superfluous: Vec<str> = Vec.new<str>()
+    let malformed: Vec<MalformedField> = Vec.new<MalformedField>()
+
+    for field in reqs.required {
+        if field == "journaltitle" {
+            if e.get_non_empty("journaltitle").is_none() && e.get_non_empty("journal").is_none() {
+                missing.push("journaltitle")
+            }
+        } else if field == "location" {
+            if e.get_non_empty("location").is_none() && e.get_non_empty("address").is_none() {
+                missing.push("location")
+            }
+        } else if field == "school"
+            && (e.entry_type is .Thesis | .MastersThesis | .PhdThesis)
+        {
+            if e.get_non_empty("school").is_none() && e.get_non_empty("institution").is_none() {
+                missing.push("school")
+            }
+        } else if e.get_non_empty(field).is_none() {
+            missing.push(field.clone())
+        }
+    }
+
+    for field in reqs.forbidden {
+        if e.get_non_empty(field).is_some() {
+            superfluous.push(field.clone())
+        }
+    }
+
+    let has_author: bool = e.get_non_empty("author").is_some()
+    let has_editor: bool = !e.editors().is_empty()
+    match reqs.author_eds_field {
+        .OneRequired => {
+            if !has_author && !has_editor { missing.push("author") }
+        }
+        .BothRequired => {
+            if !has_editor { missing.push("editor") }
+            if !has_author { missing.push("author") }
+        }
+        .AuthorRequired | .AuthorRequiredEditorOptional => {
+            if !has_author { missing.push("author") }
+        }
+        .EditorRequiredAuthorForbidden => {
+            if !has_editor { missing.push("editor") }
+            if has_author { superfluous.push("author") }
+        }
+        .NoneRequired => {}
+    }
+
+    let has_pages: bool = e.get_non_empty("pages").is_some()
+    let has_chapter: bool = e.get_non_empty("chapter").is_some()
+    match reqs.page_chapter_field {
+        .OneRequired => {
+            if !has_pages && !has_chapter { missing.push("pages") }
+        }
+        .BothForbidden => {
+            if has_pages { superfluous.push("pages") }
+            if has_chapter { superfluous.push("chapter") }
+        }
+        .PagesRequired => {
+            if !has_pages { missing.push("pages") }
+        }
+        .None | .BothOptional | .PagesOptional => {}
+    }
+
+    for f in e.fields {
+        let err_opt: Option<TypeError> = if f.key == "pages" {
+            try { let _ = parse_page_ranges(f.chunks)?; .None } catch { TypeError { span, kind } => .Some(TypeError.new(span, kind)) }
+        } else if f.key == "volume" || f.key == "volumes" {
+            try { let _ = parse_i64(f.chunks)?; .None } catch { TypeError { span, kind } => .Some(TypeError.new(span, kind)) }
+        } else if f.key == "pagination" || f.key == "bookpagination" {
+            try { let _ = parse_pagination(f.chunks)?; .None } catch { TypeError { span, kind } => .Some(TypeError.new(span, kind)) }
+        } else if f.key == "gender" {
+            try { let _ = parse_gender(f.chunks)?; .None } catch { TypeError { span, kind } => .Some(TypeError.new(span, kind)) }
+        } else {
+            .None
+        }
+        if err_opt is .Some(te) {
+            malformed.push(MalformedField { field: f.key.clone(), error: te })
+        }
+    }
+
+    let date_ok: bool = try {
+        let _ = e.date()?
+        true
+    } catch {
+        RetrievalError.Missing(_) => false,
+        RetrievalError.TypeError(te) => {
+            malformed.push(MalformedField { field: "date", error: te })
+            true
+        }
+    }
+    if reqs.needs_date && !date_ok {
+        missing.push("year")
+    }
+
+    Report { missing, superfluous, malformed }
+}
+
+/// Complete parsed bibliography with HashDoS-safe `std.SecureMap` key index,
+/// `@preamble` blocks, and expanded `@string` macro definitions.
+pub struct Bibliography {
+    pub entries: Vec<Entry>,
+    priv keys_index: std.SecureMap<str, u64>,
+    pub preamble: Vec<str>,
+    pub strings: Vec<(str, str)>,
+}
+
+impl std.Eq for Bibliography {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries && a.preamble == b.preamble && a.strings == b.strings
+    }
+}
+
+/// Creates a new, empty `Bibliography` using the deterministic pure SipHash key.
+pub fn Bibliography.new() -> Bibliography {
+    Bibliography.with_sip_key(default_sip_key())
+}
+
+/// Creates a new, empty `Bibliography` with a caller-supplied `std.crypto.SipKey`.
+pub fn Bibliography.with_sip_key(key: std.crypto.SipKey) -> Bibliography {
+    Bibliography {
+        entries: Vec.new<Entry>(),
+        keys_index: std.SecureMap.with_key<str, u64>(key),
+        preamble: Vec.new<str>(),
+        strings: Vec.new<(str, str)>(),
+    }
+}
+
+/// Parses a BibTeX / BibLaTeX UTF-8 string into a `Bibliography`.
+pub fn Bibliography.parse(src: str) -> Bibliography fails { ParseError } {
+    parse_bibliography(src)?
+}
+
+/// Validates UTF-8 bytes and parses them into a `Bibliography`.
+pub fn Bibliography.parse_bytes(bytes: [u8]) -> Bibliography fails { ParseError } {
+    parse_bibliography_bytes(bytes)?
+}
+
+/// Number of entries in the bibliography.
+@inline
+pub fn Bibliography.len(b: Bibliography) -> u64 {
+    b.entries.len()
+}
+
+/// True iff the bibliography contains zero entries.
+@inline
+pub fn Bibliography.is_empty(b: Bibliography) -> bool {
+    b.entries.is_empty()
+}
+
+/// True iff `key` (or an alias pointing to an entry) exists in the bibliography.
+@inline
+pub fn Bibliography.contains(b: Bibliography, key: str) -> bool {
+    b.keys_index.contains_str(key)
+}
+
+/// Borrows the `Entry` matching `key` (or any alias registered via `ids` or `alias`), or `.None`.
+pub fn Bibliography.get(b: Bibliography, key: str) -> Option<view Entry> {
+    match b.keys_index.get_cloned_str(key) {
+        .Some(idx) => {
+            if idx < b.entries.len() {
+                .Some(b.entries[idx])
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns an owned clone of the `Entry` matching `key`, or `.None`.
+pub fn Bibliography.get_cloned(b: Bibliography, key: str) -> Option<Entry> {
+    match b.keys_index.get_cloned_str(key) {
+        .Some(idx) => {
+            if idx < b.entries.len() {
+                .Some(b.entries[idx].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Lists all canonical entry keys in insertion order.
+pub fn Bibliography.keys(b: Bibliography) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(b.entries.len())
+    for e in b.entries {
+        out.push(e.key.clone())
+    }
+    out
+}
+
+/// Inserts an `Entry`. If an entry with the same key already exists, replaces it and returns the old one.
+/// Automatically indexes any aliases listed in the entry's `ids` field.
+pub fn Bibliography.insert(mut b: Bibliography, move entry: Entry) -> Option<Entry> {
+    match b.keys_index.get_cloned_str(entry.key) {
+        .Some(idx) => {
+            let prev: Entry = b.entries[idx].clone()
+            let aliases: Vec<str> = entry.ids()
+            b.entries[idx] = move entry
+            for alias in aliases {
+                if alias.len() > 0u64 {
+                    b.keys_index.insert(alias.clone(), idx)
+                }
+            }
+            .Some(prev)
+        }
+        .None => {
+            let idx: u64 = b.entries.len()
+            b.keys_index.insert(entry.key.clone(), idx)
+            let aliases: Vec<str> = entry.ids()
+            for alias in aliases {
+                if alias.len() > 0u64 {
+                    b.keys_index.insert(alias.clone(), idx)
+                }
+            }
+            b.entries.push(move entry)
+            .None
+        }
+    }
+}
+
+/// Registers `alias` as an alternate lookup key for the entry at `key`.
+/// Does nothing if `key` does not exist.
+pub fn Bibliography.alias(mut b: Bibliography, key: str, alias: str) {
+    if b.keys_index.get_cloned_str(key) is .Some(idx) {
+        b.keys_index.insert(alias.clone(), idx)
+    }
+}
+
+/// Removes the entry addressed by `key` (or alias) and updates all remaining index entries.
+pub fn Bibliography.remove(mut b: Bibliography, key: str) -> Option<Entry> {
+    let idx: u64 = match b.keys_index.get_cloned_str(key) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let removed: Entry = b.entries[idx].clone()
+    let n: u64 = b.entries.len()
+    let next_entries: Vec<Entry> = Vec.with_capacity<Entry>(n - 1u64)
+    for i in 0u64..n {
+        if i != idx {
+            next_entries.push(b.entries[i].clone())
+        }
+    }
+    b.entries = move next_entries
+
+    // Rebuild index preserving all remaining primary keys and custom aliases.
+    let kept_pairs: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let old_keys: Vec<str> = b.keys_index.keys()
+    for k in old_keys {
+        if b.keys_index.get_cloned_str(k) is .Some(v) {
+            if v < idx {
+                kept_pairs.push((k.clone(), v))
+            } else if v > idx {
+                kept_pairs.push((k.clone(), v - 1u64))
+            }
+        }
+    }
+    b.keys_index.clear()
+    for pair in kept_pairs {
+        b.keys_index.insert(pair.0.clone(), pair.1)
+    }
+
+    .Some(removed)
+}
+
+/// Serializes `b` into UTF-8 BibLaTeX syntax.
+@inline
+pub fn Bibliography.to_biblatex_string(b: Bibliography) -> str {
+    bibliography_to_biblatex_string(b)
+}
+
+/// Serializes `b` into ASCII-escaped classic BibTeX syntax.
+@inline
+pub fn Bibliography.to_bibtex_string(b: Bibliography) -> str {
+    bibliography_to_bibtex_string(b)
+}
+
+/// Exports `b` as compact RFC 8259 CSL-JSON.
+@inline
+pub fn Bibliography.to_csl_json(b: Bibliography) -> str {
+    bibliography_to_csl_json(b)
+}
+
+/// Exports `b` as pretty-printed RFC 8259 CSL-JSON.
+@inline
+pub fn Bibliography.to_csl_json_pretty(b: Bibliography) -> str {
+    bibliography_to_csl_json_pretty(b)
+}
+
+/// Serializes `e` into UTF-8 BibLaTeX syntax.
+@inline
+pub fn Entry.to_biblatex_string(e: Entry) -> str {
+    entry_to_biblatex_string(e)
+}
+
+/// Serializes `e` into ASCII-escaped classic BibTeX syntax.
+@inline
+pub fn Entry.to_bibtex_string(e: Entry) -> str {
+    entry_to_bibtex_string(e)
+}
+
+/// Exports `e` as compact RFC 8259 CSL-JSON object.
+@inline
+pub fn Entry.to_csl_json(e: Entry) -> str {
+    entry_to_csl_json(e)
+}
+
+// ---- Crossref & XData inheritance resolution ----
+
+/// Copies inheritable fields from resolved `parent` into `child` per BibLaTeX rules.
+priv fn inherit_from_parent(mut child: Entry, parent: Entry) fails { TypeError } {
+    let reqs: Requirements = child.entry_type.requirements()
+    let relevant: Vec<str> = reqs.required
+    for f in reqs.optional { relevant.push(f.clone()) }
+    for f in reqs.page_chapter_field.possible() { relevant.push(f.clone()) }
+    for f in reqs.author_eds_field.possible() { relevant.push(f.clone()) }
+
+    if child.entry_type is .XData {
+        for pf in parent.fields {
+            relevant.push(pf.key.clone())
+        }
+    }
+
+    for f in relevant {
+        if child.contains(f) {
+            continue
+        }
+        if (f == "journaltitle" || f == "journalsubtitle") && parent.entry_type == .Periodical {
+            let src_key: str = if f == "journalsubtitle" { "subtitle" } else { "title" }
+            if parent.get_cloned(src_key) is .Some(item) {
+                child.set(f, move item)
+            }
+        } else if (f == "booktitle" || f == "booksubtitle" || f == "booktitleaddon")
+            && parent.entry_type.is_collection()
+        {
+            let src_key: str = if f == "booksubtitle" {
+                "subtitle"
+            } else if f == "booktitleaddon" {
+                "titleaddon"
+            } else {
+                "title"
+            }
+            if parent.get_cloned(src_key) is .Some(item) {
+                child.set(f, move item)
+            }
+        } else if (f == "maintitle" || f == "mainsubtitle" || f == "maintitleaddon")
+            && parent.entry_type.is_multi_volume()
+        {
+            let src_key: str = if f == "mainsubtitle" {
+                "subtitle"
+            } else if f == "maintitleaddon" {
+                "titleaddon"
+            } else {
+                "title"
+            }
+            if parent.get_cloned(src_key) is .Some(item) {
+                child.set(f, move item)
+            }
+        } else if f == "address" || f == "location" {
+            let alt: str = if f == "address" { "location" } else { "address" }
+            match parent.get_cloned(f) {
+                .Some(item) => child.set(f, move item),
+                .None => {
+                    if parent.get_cloned(alt) is .Some(item2) {
+                        child.set(f, move item2)
+                    }
+                }
+            }
+        } else if f == "institution" || f == "school" {
+            let alt: str = if f == "institution" { "school" } else { "institution" }
+            match parent.get_cloned(f) {
+                .Some(item) => child.set(f, move item),
+                .None => {
+                    if parent.get_cloned(alt) is .Some(item2) {
+                        child.set(f, move item2)
+                    }
+                }
+            }
+        } else if f == "journaltitle" {
+            match parent.get_cloned("journaltitle") {
+                .Some(item) => child.set("journaltitle", move item),
+                .None => {
+                    if parent.get_cloned("journal") is .Some(item2) {
+                        child.set("journaltitle", move item2)
+                    }
+                }
+            }
+        } else if f == "title" || f == "addendum" || f == "note" {
+            // Never inherited via crossref unless child is @xdata (handled above? No, @xdata copies everything except excluded? Wait: xdata should also copy note/title if needed; keep standard rule for non-xdata).
+            if child.entry_type is .XData {
+                if parent.get_cloned(f) is .Some(item) {
+                    child.set(f, move item)
+                }
+            }
+        } else {
+            if parent.get_cloned(f) is .Some(item) {
+                child.set(f, move item)
+            }
+        }
+    }
+
+    if child.entry_type is .XData {
+        return ()
+    }
+
+    if reqs.needs_date && !child.contains("date") && !child.contains("year") {
+        let pdate_opt: Option<Permissive<Date>> = try {
+            .Some(parent.date()?)
+        } catch {
+            RetrievalError.Missing(_) => .None,
+            RetrievalError.TypeError(te) => fail te,
+        }
+        if pdate_opt is .Some(pd) {
+            child.set_date(pd)
+        }
+    }
+}
+
+/// Recursively resolves `crossref` and `xdata` dependencies for one `Entry`, detecting cycles.
+priv fn resolve_entry_crossrefs(
+    full_src: [u8],
+    bib: Bibliography,
+    mut entry: Entry,
+    mut ancestors: Vec<str>,
+    max_depth: u64,
+) fails { ParseError } {
+    if !entry.contains("crossref") && !entry.contains("xdata") {
+        return ()
+    }
+    if ancestors.len() >= max_depth {
+        fail ParseError.at_pos(full_src, 0u64, .MaxDepthExceeded)
+    }
+
+    ancestors.push(entry.key.clone())
+
+    let refs: Vec<(Entry, Span)> = Vec.new<(Entry, Span)>()
+
+    if entry.get("crossref") is .Some(cc) {
+        let sp: Span = chunks_span(cc)
+        let target_key: str = trim_ws_view(format_verbatim(cc)).to_owned()
+        if target_key.len() > 0u64 {
+            if bib.get_cloned(target_key) is .Some(parent_entry) {
+                refs.push((move parent_entry, sp))
+            }
+        }
+    }
+
+    if entry.get("xdata") is .Some(xc) {
+        let sp: Span = chunks_span(xc)
+        let keys: Vec<str> = parse_string_list(xc)
+        for xk in keys {
+            if xk.len() > 0u64 {
+                if bib.get_cloned(xk) is .Some(parent_entry) {
+                    refs.push((move parent_entry, sp))
+                }
+            }
+        }
+    }
+
+    for item in move refs {
+        let parent: Entry = item.0
+        let sp: Span = item.1
+        for anc in ancestors {
+            if anc == parent.key {
+                if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+                fail ParseError.at_span(full_src, sp, .CircularReference(parent.key.clone()))
+            }
+        }
+        resolve_entry_crossrefs(full_src, bib, mut parent, mut ancestors, max_depth)?
+        try {
+            inherit_from_parent(mut entry, parent)?
+        } catch {
+            TypeError { span: tes, kind } => {
+                if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+                fail ParseError.at_span(full_src, tes, .ResolutionError(kind))
+            }
+        }
+    }
+
+    let _ = entry.remove("xdata")
+    if ancestors.len() > 0u64 { ancestors.truncate(ancestors.len() - 1u64) }
+}
+
+/// Resolves all `crossref` and `xdata` links across every entry in `bib`.
+pub fn resolve_all_crossrefs(full_src: [u8], mut bib: Bibliography, max_depth: u64) fails { ParseError } {
+    let n: u64 = bib.entries.len()
+    let resolved: Vec<Entry> = Vec.with_capacity<Entry>(n)
+    let ancestors: Vec<str> = Vec.new<str>()
+
+    for i in 0u64..n {
+        let entry: Entry = bib.entries[i].clone()
+        resolve_entry_crossrefs(full_src, bib, mut entry, mut ancestors, max_depth)?
+        resolved.push(move entry)
+    }
+
+    bib.entries = move resolved
+}

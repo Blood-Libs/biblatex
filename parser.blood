@@ -1,0 +1,456 @@
+/// BibTeX / BibLaTeX field content parser, macro expander (`@string` & built-in months),
+/// and top-level `Bibliography` construction with `crossref` / `xdata` resolution.
+namespace biblatex
+
+/// Internal state for parsing a literal field slice into `Vec<SpannedChunk>`.
+priv struct ContentState {
+    priv pos: u64,
+    priv start: u64,
+    priv depth: u64,
+    priv verb_field: bool,
+    priv max_depth: u64,
+    priv cur_is_verbatim: bool,
+    priv cur_buf: str,
+    priv result: Vec<SpannedChunk>,
+}
+
+/// Flushes `st.cur_buf` into `st.result` if non-empty, switching mode to match `new_depth`.
+priv fn content_turnaround(mut st: ContentState, new_depth: u64, offset: u64) {
+    if st.cur_buf.len() > 0u64 {
+        let chunk: Chunk = if st.cur_is_verbatim {
+            Chunk.Verbatim(move st.cur_buf)
+        } else {
+            Chunk.Normal(move st.cur_buf)
+        }
+        st.result.push(SpannedChunk.new(move chunk, Span.new(offset + st.start, offset + st.pos)))
+        st.cur_buf = ""
+    }
+    st.cur_is_verbatim = new_depth > 0u64
+    st.start = st.pos
+}
+
+/// Skips ASCII whitespace inside a content slice, returning true if at least one byte was skipped.
+priv fn content_eat_ws(bytes: [u8], mut st: ContentState) -> bool {
+    let n: u64 = bytes.len()
+    let before: u64 = st.pos
+    while st.pos < n && std.text.is_ascii_space(bytes[st.pos]) {
+        st.pos += 1u64
+    }
+    st.pos > before
+}
+
+/// Evaluates a `\...` escape or LaTeX command starting at `st.pos` (pointing at `\`).
+priv fn content_backslash(
+    full_src: [u8],
+    text: str,
+    bytes: [u8],
+    mut st: ContentState,
+    offset: u64,
+    rec_depth: u64,
+) -> str fails { ParseError } {
+    let n: u64 = bytes.len()
+    // Consume '\\'
+    st.pos += 1u64
+    if st.pos >= n {
+        fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
+    }
+
+    let d: std.text.Decoded = std.text.decode_char(text, st.pos)
+    let cp: u32 = d.c
+
+    if cp != 0x5eu32 && cp != 0x7eu32 && is_escapable(cp, st.verb_field, true) {
+        st.pos += d.len
+        return std.text.from_scalar(cp)
+    }
+    if st.verb_field {
+        return "\\"
+    }
+    if cp == 0x20u32 {
+        // TeX control space `\ `
+        st.pos += d.len
+        return " "
+    }
+    if cp < 0x20u32 || cp == 0x7fu32 || is_unicode_ws(cp) {
+        st.pos += d.len
+        let out: str = "\\"
+        std.text.push_char(mut out, d.c)
+        return out
+    }
+
+    // Parse command name
+    let cmd_start: u64 = st.pos
+    st.pos += d.len
+    if !is_single_char_cmd(cp, false) {
+        while st.pos < n && is_id_continue_byte(bytes[st.pos]) {
+            let step: u64 = std.text.scalar_len(bytes[st.pos])
+            st.pos = if st.pos + step <= n { st.pos + step } else { n }
+        }
+    }
+    let cmd: view str = text[cmd_start..st.pos]
+    let ws: bool = content_eat_ws(bytes, mut st)
+    let cmd_is_single: bool = (st.pos - cmd_start == d.len) || (cmd.len() == d.len)
+
+    let arg: Option<str> = if (st.pos >= n || bytes[st.pos] != '{')
+        && cmd_is_single
+        && cp != 0x2du32
+        && is_single_char_cmd(cp, ws)
+    {
+        if st.pos < n {
+            let ad: std.text.Decoded = std.text.decode_char(text, st.pos)
+            let a_start: u64 = st.pos
+            st.pos += ad.len
+            .Some(text[a_start..st.pos].clone())
+        } else {
+            .None
+        }
+    } else if !ws && st.pos < n && bytes[st.pos] == '{' {
+        if rec_depth >= st.max_depth {
+            fail ParseError.at_pos(full_src, offset + st.pos, .MaxDepthExceeded)
+        }
+        st.pos += 1u64
+        let arg_start: u64 = st.pos
+        let bdepth: u64 = 1u64
+        while st.pos < n {
+            let b: u8 = bytes[st.pos]
+            if b == '{' {
+                bdepth += 1u64
+                if bdepth > st.max_depth {
+                    fail ParseError.at_pos(full_src, offset + st.pos, .MaxDepthExceeded)
+                }
+                st.pos += 1u64
+            } else if b == '}' {
+                bdepth -= 1u64
+                if bdepth == 0u64 {
+                    let arg_end: u64 = st.pos
+                    st.pos += 1u64
+                    let inner_chunks: Vec<SpannedChunk> = parse_content_inner(
+                        full_src,
+                        "",
+                        text[arg_start..arg_end],
+                        offset + arg_start,
+                        st.max_depth,
+                        rec_depth + 1u64,
+                    )?
+                    return execute_latex_command(cmd, .Some(format_verbatim(inner_chunks)))
+                }
+                st.pos += 1u64
+            } else if b == '\\' {
+                st.pos += 1u64
+                if st.pos < n {
+                    let step: u64 = std.text.scalar_len(bytes[st.pos])
+                    st.pos = if st.pos + step <= n { st.pos + step } else { n }
+                }
+            } else {
+                let step: u64 = std.text.scalar_len(b)
+                st.pos = if st.pos + step <= n { st.pos + step } else { n }
+            }
+        }
+        fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
+    } else {
+        .None
+    }
+
+    execute_latex_command(cmd, arg)
+}
+
+/// Parses inline TeX math `$...$` starting at `st.pos` (pointing at `$`).
+priv fn content_math(
+    full_src: [u8],
+    text: str,
+    bytes: [u8],
+    mut st: ContentState,
+    offset: u64,
+) -> SpannedChunk fails { ParseError } {
+    let n: u64 = bytes.len()
+    st.pos += 1u64
+    let m_start: u64 = st.pos
+    while st.pos < n && bytes[st.pos] != '$' {
+        let step: u64 = std.text.scalar_len(bytes[st.pos])
+        st.pos = if st.pos + step <= n { st.pos + step } else { n }
+    }
+    if st.pos >= n {
+        fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
+    }
+    let m_end: u64 = st.pos
+    st.pos += 1u64
+    st.start = st.pos
+    SpannedChunk.new(
+        Chunk.Math(text[m_start..m_end].clone()),
+        Span.new(offset + m_start, offset + m_end),
+    )
+}
+
+/// Parses a literal field string `text` into decoded `Vec<SpannedChunk>`.
+priv fn parse_content_inner(
+    full_src: [u8],
+    field_key: str,
+    text: str,
+    offset: u64,
+    max_depth: u64,
+    rec_depth: u64,
+) -> Vec<SpannedChunk> fails { ParseError } {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let st: ContentState = ContentState {
+        pos: 0u64,
+        start: 0u64,
+        depth: 0u64,
+        verb_field: is_verbatim_field(field_key),
+        max_depth,
+        cur_is_verbatim: false,
+        cur_buf: "",
+        result: Vec.new<SpannedChunk>(),
+    }
+
+    while st.pos < n {
+        let b: u8 = bytes[st.pos]
+        if b == '\\' {
+            let expanded: str = content_backslash(full_src, text, bytes, mut st, offset, rec_depth)?
+            st.cur_buf.push(expanded)
+        } else if b == '$' && !st.verb_field {
+            content_turnaround(mut st, st.depth, offset)
+            let math_sc: SpannedChunk = content_math(full_src, text, bytes, mut st, offset)?
+            st.result.push(move math_sc)
+        } else if b == '{' {
+            st.depth += 1u64
+            if st.depth > st.max_depth {
+                fail ParseError.at_pos(full_src, offset + st.pos, .MaxDepthExceeded)
+            }
+            content_turnaround(mut st, st.depth, offset)
+            st.pos += 1u64
+            st.start = st.pos
+        } else if b == '}' {
+            if st.depth == 0u64 {
+                let err_pos: u64 = offset + st.pos
+                fail ParseError.at_span(full_src, Span.new(err_pos, err_pos + 1u64), .Unexpected(.ClosingBrace))
+            }
+            st.depth -= 1u64
+            content_turnaround(mut st, st.depth, offset)
+            st.pos += 1u64
+            st.start = st.pos
+        } else if b == '-' && !st.verb_field {
+            let count: u64 = 0u64
+            while st.pos < n && bytes[st.pos] == '-' && count < 3u64 {
+                count += 1u64
+                st.pos += 1u64
+            }
+            if count == 1u64 {
+                st.cur_buf.push_byte('-')
+            } else if count == 2u64 {
+                st.cur_buf.push("–")
+            } else {
+                st.cur_buf.push("—")
+            }
+        } else if b == '`' && !st.verb_field && st.pos + 1u64 < n && bytes[st.pos + 1u64] == '`' {
+            st.cur_buf.push("“")
+            st.pos += 2u64
+        } else if b == '\'' && !st.verb_field && st.pos + 1u64 < n && bytes[st.pos + 1u64] == '\'' {
+            st.cur_buf.push("”")
+            st.pos += 2u64
+        } else if b == '~' && !st.verb_field {
+            st.cur_buf.push("\u{00A0}")
+            st.pos += 1u64
+        } else if std.text.is_ascii_space(b) {
+            st.cur_buf.push_byte(' ')
+            let _ = content_eat_ws(bytes, mut st)
+        } else if b < 0x80u8 {
+            st.cur_buf.push_byte(b)
+            st.pos += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, st.pos)
+            std.text.push_char(mut st.cur_buf, d.c)
+            st.pos += d.len
+        }
+    }
+
+    if st.cur_buf.len() > 0u64 || st.result.is_empty() {
+        let chunk: Chunk = if st.cur_is_verbatim {
+            Chunk.Verbatim(move st.cur_buf)
+        } else {
+            Chunk.Normal(move st.cur_buf)
+        }
+        st.result.push(SpannedChunk.new(move chunk, Span.new(offset + st.start, offset + st.pos)))
+    }
+
+    st.result
+}
+
+/// Decodes a standalone LaTeX string into plain Unicode text (convenience helper).
+pub fn decode_latex(src: str) -> str fails { ParseError } {
+    let bytes: [u8] = src
+    let chunks: Vec<SpannedChunk> = parse_content_inner(bytes, "", src, 0u64, MAX_DEPTH, 0u64)?
+    format_verbatim(chunks)
+}
+
+/// Resolves a `RawField` into decoded `Vec<SpannedChunk>`, expanding `@string` macros and
+/// built-in month abbreviations (`jan`..`dec`), with cycle and depth protection.
+priv fn resolve_raw_field(
+    full_src: [u8],
+    field_key: str,
+    raw_field: RawField,
+    abbr_map: std.SecureMap<str, RawField>,
+    mut expanding: Vec<str>,
+    max_depth: u64,
+) -> Vec<SpannedChunk> fails { ParseError } {
+    let chunks: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
+
+    for rc in raw_field.chunks {
+        match rc.v {
+            .Abbreviation(abbr) => {
+                let norm_abbr: str = std.text.ascii_lower_str(abbr)
+                for active in expanding {
+                    if active == norm_abbr {
+                        fail ParseError.at_span(full_src, rc.span, .CircularReference(abbr.clone()))
+                    }
+                }
+                if expanding.len() >= max_depth {
+                    fail ParseError.at_span(full_src, rc.span, .MaxDepthExceeded)
+                }
+                match abbr_map.get_cloned_str(norm_abbr) {
+                    .Some(target_field) => {
+                        expanding.push(norm_abbr.clone())
+                        let sub: Vec<SpannedChunk> = resolve_raw_field(
+                            full_src,
+                            field_key,
+                            target_field,
+                            abbr_map,
+                            mut expanding,
+                            max_depth,
+                        )?
+                        if expanding.len() > 0u64 {
+                            expanding.truncate(expanding.len() - 1u64)
+                        }
+                        for sc in move sub {
+                            chunks.push(move sc)
+                        }
+                    }
+                    .None => {
+                        match month_for_abbr(abbr) {
+                            .Some((month_name, _)) => {
+                                chunks.push(SpannedChunk.new(Chunk.Normal(month_name.clone()), rc.span))
+                            }
+                            .None => {
+                                fail ParseError.at_span(full_src, rc.span, .UnknownAbbreviation(abbr.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+            .Normal(s) => {
+                let sub: Vec<SpannedChunk> = parse_content_inner(
+                    full_src,
+                    field_key,
+                    s,
+                    rc.span.start,
+                    max_depth,
+                    0u64,
+                )?
+                for sc in move sub {
+                    chunks.push(move sc)
+                }
+            }
+        }
+    }
+
+    flatten_chunks(mut chunks)
+    chunks
+}
+
+/// Builds a `Bibliography` from a `RawBibliography` with an explicit `SipKey` and `max_depth`.
+pub fn bibliography_from_raw(
+    full_src: [u8],
+    raw: RawBibliography,
+    sip_key: std.crypto.SipKey,
+    max_depth: u64,
+) -> Bibliography fails { ParseError } {
+    let bib: Bibliography = Bibliography.with_sip_key(sip_key)
+    let abbr_map: std.SecureMap<str, RawField> = std.SecureMap.with_key<str, RawField>(sip_key)
+
+    // Register @string abbreviations (case-insensitive keys; later definitions override earlier ones).
+    for pair in raw.abbreviations {
+        let lower_key: str = std.text.ascii_lower_str(pair.key)
+        abbr_map.insert(move lower_key, pair.value.clone())
+    }
+
+    // Store expanded @string pairs on Bibliography.strings in definition order.
+    let expanding: Vec<str> = Vec.new<str>()
+    for pair in raw.abbreviations {
+        let self_key: str = std.text.ascii_lower_str(pair.key)
+        expanding.push(move self_key)
+        let expanded_chunks: Vec<SpannedChunk> = resolve_raw_field(
+            full_src,
+            "",
+            pair.value,
+            abbr_map,
+            mut expanding,
+            max_depth,
+        )?
+        if expanding.len() > 0u64 {
+            expanding.truncate(expanding.len() - 1u64)
+        }
+        bib.strings.push((pair.key.clone(), format_verbatim(expanded_chunks)))
+    }
+
+    // Expand @preamble entries.
+    for pre in raw.preamble {
+        let pre_chunks: Vec<SpannedChunk> = resolve_raw_field(
+            full_src,
+            "",
+            pre,
+            abbr_map,
+            mut expanding,
+            max_depth,
+        )?
+        bib.preamble.push(format_verbatim(pre_chunks))
+    }
+
+    // Parse all bibliography entries.
+    for raw_entry in raw.entries {
+        if bib.contains(raw_entry.key) {
+            fail ParseError.at_span(full_src, raw_entry.span, .DuplicateKey(raw_entry.key.clone()))
+        }
+        let entry: Entry = Entry.new(raw_entry.key, EntryType.parse(raw_entry.kind))
+        for pair in raw_entry.fields {
+            let field_key: str = normalize_field_key(pair.key)
+            let parsed_chunks: Vec<SpannedChunk> = resolve_raw_field(
+                full_src,
+                field_key,
+                pair.value,
+                abbr_map,
+                mut expanding,
+                max_depth,
+            )?
+            entry.set(field_key, move parsed_chunks)
+        }
+        let _ = bib.insert(move entry)
+    }
+
+    // Resolve crossref and xdata inheritance across all entries (with cycle protection).
+    resolve_all_crossrefs(full_src, mut bib, max_depth)?
+
+    bib
+}
+
+/// Parses a BibTeX / BibLaTeX UTF-8 string into a `Bibliography`.
+pub fn parse_bibliography(src: str) -> Bibliography fails { ParseError } {
+    let raw: RawBibliography = parse_raw_with_depth(src, MAX_DEPTH)?
+    let bytes: [u8] = src
+    bibliography_from_raw(bytes, raw, default_sip_key(), MAX_DEPTH)?
+}
+
+/// Parses a BibTeX / BibLaTeX string with a custom maximum nesting depth.
+pub fn parse_bibliography_with_depth(src: str, max_depth: u64) -> Bibliography fails { ParseError } {
+    let raw: RawBibliography = parse_raw_with_depth(src, max_depth)?
+    let bytes: [u8] = src
+    bibliography_from_raw(bytes, raw, default_sip_key(), max_depth)?
+}
+
+/// Validates UTF-8 bytes and parses them into a `Bibliography`.
+pub fn parse_bibliography_bytes(bytes: [u8]) -> Bibliography fails { ParseError } {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail ParseError.at_pos(bytes, at, .InvalidUtf8)
+    }
+    parse_bibliography(text)?
+}

@@ -1,0 +1,308 @@
+/// Comprehensive tests for Person (3 BibTeX forms + Extended Name Format + organizations),
+/// EDTF / ISO-8601 & legacy Dates, PageRanges, Roman numerals, Pagination, EditorType,
+/// Gender, and Language.
+namespace biblatex
+
+test "person list splitting: standard, multiline, leading/trailing/consecutive and, verbatim" {
+    let list1: PersonList = parse_person_list([normal_chunk("Johannes Gutenberg and Aldus Manutius and Claude Garamond")])
+    assert !list1.and_others
+    assert list1.len() == 3u64
+    assert list1.people[0u64] == Person.new("Gutenberg", "Johannes")
+    assert list1.people[1u64] == Person.new("Manutius", "Aldus")
+    assert list1.people[2u64] == Person.new("Garamond", "Claude")
+
+    // `and others` marker vs standalone `others`
+    let list2: PersonList = parse_person_list([normal_chunk("Johannes Gutenberg and Aldus Manutius and others")])
+    assert list2.has_and_others()
+    assert list2.len() == 2u64
+    assert list2.people[0u64].name == "Gutenberg"
+    assert list2.people[1u64].name == "Manutius"
+    assert chunks_to_biblatex_string(person_list_to_chunks(list2), false) == "{Gutenberg, Johannes and Manutius, Aldus and others}"
+
+    let list3: PersonList = parse_person_list([normal_chunk("others")])
+    assert !list3.has_and_others()
+    assert list3.len() == 1u64
+    assert list3.people[0u64].name == "others"
+
+    // Words containing "and" inside are NOT split
+    let list4: PersonList = parse_person_list([normal_chunk("Johannes anderson Gutenberg and Claudeand Garamond and Aanderson Manutius")])
+    assert list4.len() == 3u64
+    assert list4.people[0u64].prefix == "anderson"
+    assert list4.people[0u64].name == "Gutenberg"
+    assert list4.people[1u64].given_name == "Claudeand"
+    assert list4.people[2u64].given_name == "Aanderson"
+
+    // Organizations protected by braces (including `and` inside `{...}`)
+    let bib: Bibliography = Bibliography.parse("@misc{who, author = {{World Health Organization} and {Robert and Sons, Inc.}}}")?
+    let e: view Entry = bib.get("who") ?? Entry.new("", .Misc)
+    let orgs: PersonList = e.author()?
+    assert orgs.len() == 2u64
+    assert orgs.people[0u64] == Person.new("World Health Organization", "")
+    assert orgs.people[1u64] == Person.new("Robert and Sons, Inc.", "")
+}
+
+test "person form 1 (First von Last) with case and verbatim rules" {
+    let p0: Person = parse_person([normal_chunk("")])
+    assert p0.name == "" && p0.given_name == "" && p0.prefix == ""
+
+    let p1: Person = parse_person([normal_chunk("jean de la fontaine")])
+    assert p1.name == "fontaine" && p1.prefix == "jean de la" && p1.given_name == ""
+
+    let p2: Person = parse_person([normal_chunk("Jean de la fontaine")])
+    assert p2.name == "fontaine" && p2.prefix == "de la" && p2.given_name == "Jean"
+
+    let p3: Person = parse_person([normal_chunk("Jean "), verbatim_chunk("de"), normal_chunk(" la fontaine")])
+    assert p3.name == "fontaine" && p3.prefix == "la" && p3.given_name == "Jean de"
+
+    let p4: Person = parse_person([normal_chunk("Jean "), verbatim_chunk("de"), normal_chunk(" "), verbatim_chunk("la"), normal_chunk(" fontaine")])
+    assert p4.name == "fontaine" && p4.prefix == "" && p4.given_name == "Jean de la"
+
+    let p5: Person = parse_person([normal_chunk("jean "), verbatim_chunk("de"), normal_chunk(" "), verbatim_chunk("la"), normal_chunk(" fontaine")])
+    assert p5.name == "de la fontaine" && p5.prefix == "jean" && p5.given_name == ""
+
+    let p6: Person = parse_person([normal_chunk("Jean De La Fontaine")])
+    assert p6.name == "Fontaine" && p6.prefix == "" && p6.given_name == "Jean De La"
+
+    let p7: Person = parse_person([normal_chunk("jean De la Fontaine")])
+    assert p7.name == "Fontaine" && p7.prefix == "jean De la" && p7.given_name == ""
+
+    let p8: Person = parse_person([normal_chunk("Jean de La Fontaine")])
+    assert p8.name == "La Fontaine" && p8.prefix == "de" && p8.given_name == "Jean"
+    assert format_person(p8) == "Jean de La Fontaine"
+}
+
+test "person form 2 (von Last, First) and form 3 (von Last, Jr, First)" {
+    let p1: Person = parse_person([normal_chunk("jean de la fontaine,")])
+    assert p1.name == "fontaine" && p1.prefix == "jean de la" && p1.given_name == ""
+
+    let p2: Person = parse_person([normal_chunk("de la fontaine, Jean")])
+    assert p2.name == "fontaine" && p2.prefix == "de la" && p2.given_name == "Jean"
+
+    let p3: Person = parse_person([normal_chunk("De La Fontaine, Jean")])
+    assert p3.name == "De La Fontaine" && p3.prefix == "" && p3.given_name == "Jean"
+
+    let p4: Person = parse_person([verbatim_chunk("De La"), normal_chunk(" Fontaine, Jean")])
+    assert p4.name == "Fontaine" && p4.prefix == "De La" && p4.given_name == "Jean"
+
+    let p5: Person = parse_person([normal_chunk("De la Fontaine, Jean")])
+    assert p5.name == "Fontaine" && p5.prefix == "De la" && p5.given_name == "Jean"
+
+    let p6: Person = parse_person([normal_chunk("de La Fontaine, Jean")])
+    assert p6.name == "La Fontaine" && p6.prefix == "de" && p6.given_name == "Jean"
+
+    // Form 3: two commas
+    let p7: Person = parse_person([normal_chunk("Mudd, Sr., Harcourt Fenton")])
+    assert p7.name == "Mudd" && p7.prefix == "" && p7.suffix == "Sr." && p7.given_name == "Harcourt Fenton"
+    assert format_person(p7) == "Harcourt Fenton Mudd Sr."
+    assert format_person_bibtex(p7) == "Mudd, Sr., Harcourt Fenton"
+}
+
+test "biblatex extended name format (from upstream extended_name_format.bib)" {
+    let src: str = """
+@article{vanackooij2018,
+  author = {family=Ackooij, given=W., prefix=van, useprefix=true and family=Silva, given=Rafael Ferreira, prefix=da, useprefix=false and given={Jean Pierre Simon}, given-i=JPS, prefix=de la, prefix-i=d, family=Rousse},
+  title = {Extended Names},
+  date = {2018-12-01},
+}
+"""
+    let bib: Bibliography = Bibliography.parse(src)?
+    let e: view Entry = bib.get("vanackooij2018") ?? Entry.new("", .Misc)
+    let authors: PersonList = e.author()?
+    assert authors.len() == 3u64
+    assert authors.people[0u64].name == "Ackooij"
+    assert authors.people[0u64].given_name == "W."
+    assert authors.people[0u64].prefix == "van"
+    assert authors.people[0u64].use_prefix == .Some(true)
+
+    assert authors.people[1u64].name == "Silva"
+    assert authors.people[1u64].given_name == "Rafael Ferreira"
+    assert authors.people[1u64].prefix == "da"
+    assert authors.people[1u64].use_prefix == .Some(false)
+
+    assert authors.people[2u64].name == "Rousse"
+    assert authors.people[2u64].given_name == "Jean Pierre Simon"
+    assert authors.people[2u64].given_initials == .Some("JPS")
+    assert authors.people[2u64].prefix_initials == .Some("d")
+}
+
+test "EDTF / ISO-8601 dates: points, ranges, open ranges, approximate, uncertain, BCE, timestamps" {
+    let d1: Date = Date.parse([normal_chunk("2017-10 -25?")])?
+    assert d1.format() == "2017-10-25?"
+    assert d1.uncertain && !d1.approximate
+    assert d1.value == .At(Datetime { year: 2017i32, month: .Some(10u8), day: .Some(25u8), time: .None })
+
+    let d2: Date = Date.parse([normal_chunk("19XX~")])?
+    assert d2.format() == "1900/1999~"
+    assert !d2.uncertain && d2.approximate
+    assert d2.value == .Between(
+        Datetime { year: 1900i32, month: .None, day: .None, time: .None },
+        Datetime { year: 1999i32, month: .None, day: .None, time: .None },
+    )
+
+    let d3: Date = Date.parse([normal_chunk("1948-03-02/1950")])?
+    assert d3.format() == "1948-03-02/1950"
+    assert d3.value == .Between(
+        Datetime { year: 1948i32, month: .Some(3u8), day: .Some(2u8), time: .None },
+        Datetime { year: 1950i32, month: .None, day: .None, time: .None },
+    )
+
+    let d4: Date = Date.parse([normal_chunk("2020-04-04T18:30:31/")])?
+    assert d4.format() == "2020-04-04/.."
+    assert d4.value == .After(Datetime {
+        year: 2020i32,
+        month: .Some(4u8),
+        day: .Some(4u8),
+        time: Time.from_hms(18u8, 30u8, 31u8),
+    })
+
+    let d5: Date = Date.parse([normal_chunk("/-0031-07%")])?
+    assert d5.format() == "../-0031-07%"
+    assert d5.uncertain && d5.approximate
+    assert d5.value == .Before(Datetime { year: -31i32, month: .Some(7u8), day: .None, time: .None })
+
+    let d6: Date = Date.parse([normal_chunk("-0044")])?
+    assert d6.format() == "-0044"
+    assert d6.value == .At(Datetime { year: -44i32, month: .None, day: .None, time: .None })
+
+    // Timestamps with timezone offsets
+    let dt_utc: Datetime = Datetime.parse("2020-09-06T13:39:00Z")?
+    assert dt_utc.time == Time.from_hms_offset(13u8, 39u8, 0u8, .Utc)
+    let dt_pos: Datetime = Datetime.parse("2020-09-06T13:39:00+01")?
+    assert dt_pos.time == Time.from_hms_offset(13u8, 39u8, 0u8, TimeOffset.offset_hour(1i32))
+    let dt_neg: Datetime = Datetime.parse("2020-09-06T13:39:00-02:10")?
+    assert dt_neg.time == Time.from_hms_offset(13u8, 39u8, 0u8, TimeOffset.offset(false, 2u8, 10u8))
+    assert Datetime.partial_cmp(dt_pos, dt_utc) == .Some(.Less)
+
+    // Leap year validation
+    let leap_ok: Datetime = Datetime.parse("2020-02-29")?
+    assert leap_ok.day == .Some(29u8)
+    let leap_err: Option<TypeErrorKind> = try {
+        let _ = Datetime.parse("2021-02-29")?
+        .None
+    } catch {
+        TypeError { kind, .. } => .Some(kind)
+    }
+    assert leap_err == .Some(.DayOutOfRange)
+
+    // Open on both sides rejected
+    let open_err: Option<TypeErrorKind> = try {
+        let _ = Date.parse([normal_chunk("/")])?
+        .None
+    } catch {
+        TypeError { kind, .. } => .Some(kind)
+    }
+    assert open_err == .Some(.UndefinedRange)
+}
+
+test "legacy three-field dates (year + month + day, BCE/AD, literal fallback)" {
+    let d1: Date = Date.parse_three_fields([normal_chunk("2020")], .Some([normal_chunk("January\u{00A0}12th")]), .None)?
+    assert d1.value == .At(Datetime { year: 2020i32, month: .Some(1u8), day: .Some(12u8), time: .None })
+
+    let d2: Date = Date.parse_three_fields([normal_chunk("2009")], .Some([normal_chunk("2")]), .None)?
+    assert d2.value == .At(Datetime { year: 2009i32, month: .Some(2u8), day: .None, time: .None })
+
+    let d3: Date = Date.parse_three_fields([normal_chunk("-0004")], .Some([normal_chunk("aug")]), .Some([normal_chunk("28")]))?
+    assert d3.value == .At(Datetime { year: -4i32, month: .Some(8u8), day: .Some(28u8), time: .None })
+
+    let d4: Date = Date.parse_three_fields([normal_chunk("3 BCE")], .None, .None)?
+    assert d4.value == .At(Datetime { year: -2i32, month: .None, day: .None, time: .None })
+
+    let d5: Date = Date.parse_three_fields([normal_chunk("3 AD")], .None, .None)?
+    assert d5.value == .At(Datetime { year: 3i32, month: .None, day: .None, time: .None })
+
+    // Year 0 CE rejected
+    let y0_err: Option<TypeErrorKind> = try {
+        let _ = Date.parse_three_fields([normal_chunk("0 CE")], .None, .None)?
+        .None
+    } catch {
+        TypeError { kind, .. } => .Some(kind)
+    }
+    assert y0_err == .Some(.YearZeroCE)
+
+    // Legacy BibTeX month names (June, Sept) and literal year fallback (c1988)
+    let bib: Bibliography = Bibliography.parse("@article{a, year = 2002, month = June}\n@article{b, year = 2020, month = Sept}\n@book{c, year = {c1988}}")?
+    let ea: view Entry = bib.get("a") ?? Entry.new("", .Misc)
+    let da: Permissive<Date> = ea.date()?
+    assert da == .Typed(Date {
+        value: .At(Datetime { year: 2002i32, month: .Some(6u8), day: .None, time: .None }),
+        uncertain: false,
+        approximate: false,
+    })
+
+    let eb: view Entry = bib.get("b") ?? Entry.new("", .Misc)
+    let db: Permissive<Date> = eb.date()?
+    assert db == .Typed(Date {
+        value: .At(Datetime { year: 2020i32, month: .Some(9u8), day: .None, time: .None }),
+        uncertain: false,
+        approximate: false,
+    })
+
+    let ec: view Entry = bib.get("c") ?? Entry.new("", .Misc)
+    let dc: Permissive<Date> = ec.date()?
+    assert dc is .Chunks(_)
+}
+
+test "page ranges, Roman numerals, pagination, editor types, gender, and languages" {
+    let pr: PageRanges = parse_page_ranges([normal_chunk("10--25, 30, 42-48, 194 --- 245")])?
+    assert pr.len() == 4u64
+    assert pr.ranges[0u64] == PageRange.new(10u32, 25u32)
+    assert pr.ranges[1u64] == PageRange.new(30u32, 30u32)
+    assert pr.ranges[2u64] == PageRange.new(42u32, 48u32)
+    assert pr.ranges[3u64] == PageRange.new(194u32, 245u32)
+    assert pr.format() == "10--25, 30, 42--48, 194--245"
+    assert pr.to_csl_string() == "10-25, 30, 42-48, 194-245"
+
+    // Non-numeric page falls back to Permissive.Chunks
+    let bib_p: Bibliography = Bibliography.parse("@inproceedings{p, pages = {1A1}, volume = {XLII}, edition = {IV}}")?
+    let ep: view Entry = bib_p.get("p") ?? Entry.new("", .Misc)
+    let pp: Permissive<PageRanges> = ep.pages()?
+    assert pp is .Chunks(_)
+    let vol: Permissive<i64> = ep.volume()?
+    assert vol == .Typed(42i64)
+    let ed: Permissive<i64> = ep.edition()?
+    assert ed == .Typed(4i64)
+
+    // Pagination & invalid pagination
+    assert parse_pagination([normal_chunk("section")])? == .Section
+    let bad_pag: Option<TypeErrorKind> = try {
+        let _ = parse_pagination([normal_chunk("printed")])?
+        .None
+    } catch {
+        TypeError { kind, .. } => .Some(kind)
+    }
+    assert bad_pag == .Some(.UnknownPagination)
+
+    // Gender & coalesce
+    assert parse_gender([normal_chunk("sf")])? == .SingularFemale
+    assert Gender.SingularFemale.plural() == .PluralFemale
+    assert Gender.coalesce([Gender.SingularFemale, Gender.SingularFemale]) == .Some(.PluralFemale)
+    assert Gender.coalesce([Gender.SingularFemale, Gender.SingularMale]) == .Some(.PluralNeuter)
+
+    // Languages & BCP-47 tags
+    assert parse_language_str("english") == .Some(.EnglishUS)
+    assert parse_language_str("brazil") == .Some(.PortugueseBR)
+    assert parse_language_str("portuges") == .Some(.Portuguese)
+    assert parse_language_str("ngerman") == .Some(.GermanNew)
+    assert Language.PortugueseBR.bcp47() == "pt-BR"
+    assert Language.GermanNew.bcp47() == "de"
+
+    // Editor types (ported from upstream editortypes.bib)
+    let ed_src: str = """
+@audio{Smith2018,
+  author = {Stacey Vanek Smith and Stanley Plotkin},
+  title = {The Economics of Vaccines},
+  editora = {Stacey Vanek Smith},
+  editoratype = {host},
+  editorb = {Stanley Plotkin},
+  editorbtype = {participant},
+  year = 2010,
+}
+"""
+    let bib_ed: Bibliography = Bibliography.parse(ed_src)?
+    let audio: view Entry = bib_ed.get("Smith2018") ?? Entry.new("", .Misc)
+    assert audio.entry_type == .Unknown("audio")
+    let eds: Vec<(PersonList, EditorType)> = audio.editors()
+    assert eds.len() == 2u64
+    assert eds[0u64].1 == .Unknown("host")
+    assert eds[1u64].1 == .Unknown("participant")
+}

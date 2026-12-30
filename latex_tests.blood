@@ -1,0 +1,76 @@
+/// LaTeX-to-Unicode decoder, diacritics, ligatures, typographic symbols, math,
+/// formatting commands, and ASCII LaTeX reverse-encoding tests.
+namespace biblatex
+
+test "all 15+ combining and precomposed TeX diacritics" {
+    assert decode_latex("\\\"{A}ther")? == "Äther"
+    assert decode_latex("M\\\"etal S\\= ound")? == "Mëtal Sōund"
+    assert decode_latex("L\\^{e} D\\~{u}ng Tr\\'{a}ng")? == "Lê Dũng Tráng"
+    assert decode_latex("\\b b \\c c \\d a \\H o \\k a \\r a \\u a \\v a")? == "b̲ ç ạ ő ą å ă ǎ"
+
+    // Portuguese / Spanish / French / German / Polish / Nordic / Czech / Turkish
+    assert decode_latex("S\\~{a}o Paulo, Jo\\~{a}o, A\\c{c}\\~{a}o, Caf\\'{e}, Voc\\^{e}, \\`{A}")? == "São Paulo, João, Ação, Café, Você, À"
+    assert decode_latex("Espa\\~{n}a \\textquestiondown{}C\\'{o}mo? \\textexclamdown{}Hola!")? == "España ¿Cómo? ¡Hola!"
+    assert decode_latex("Stra\\ss{}e, \\\"{O}sterreich, \\\"{U}ber, Gro\\SS{}")? == "Straße, Österreich, Über, Groẞ"
+    assert decode_latex("\\L{}\\\"{o}d\\'{z} \\k{A}\\k{e}\\'{c}\\l{}\\'{n}\\'{o}\\'{s}\\'{z}\\.{z}")? == "Łödź Ąęćłńóśźż"
+    assert decode_latex("\\AA{}ngstr\\\"{o}m, S\\o{}ren, \\O{}resund, \\AE{}ther, \\ae{}on, \\OE{}uvre, \\oe{}il, \\DJ{}okovi\\'{c}, \\dj{}ak")? == "Ångström, Søren, Øresund, Æther, æon, Œuvre, œil, Đoković, đak"
+    assert decode_latex("\\v{C}esk\\'{y} \\v{S}koda \\v{Z}ivot Dvo\\v{r}\\'{a}k \\r{u}l")? == "Český Škoda Život Dvořák ůl"
+    assert decode_latex("\\.{I}stanbul, \\u{g}a\\c{s}")? == "İstanbul, ğaş"
+}
+
+test "dotless i and j under accents" {
+    assert decode_latex("Mar\\'{\\i}a, na\\\"{\\i}ve, \\^{\\i}le, \\`{\\i}ndex, \\^{\\j}ak")? == "María, naïve, île, ìndex, ĵak"
+    assert decode_latex("K\\'{\\i}ng \\i{}")? == "Kíng ı"
+}
+
+test "typographic dashes, quotes, NBSP, escapes, and TeX logos" {
+    assert decode_latex("- Knitting A--Z --- A practical guide -----")? == "- Knitting A–Z — A practical guide —–"
+    assert decode_latex("Bose\\textendash{}Einstein uses Win\\-dows")? == "Bose–Einstein uses Windows"
+    assert decode_latex("``Hello'' and --- em\\textemdash{}dash")? == "“Hello” and — em—dash"
+    assert decode_latex("Section~4.2 \\& 50\\% \\$100 \\#1 a\\_b \\{x\\}")? == "Section\u{00A0}4.2 & 50% $100 #1 a_b {x}"
+    assert decode_latex("\\LaTeX{} and \\TeX{} and \\BibTeX{}")? == "LaTeX and TeX and BibTeX"
+    assert decode_latex("\\copyright{} 2026 \\pounds{}5 \\S{}1 \\dots{}")? == "© 2026 £5 §1 …"
+}
+
+test "formatting commands unwrap inner evaluated content" {
+    assert decode_latex("A \\emph{very \\textbf{important}} \\textit{study} of \\texttt{Rust} and \\textsc{Blood}")? == "A very important study of Rust and Blood"
+    assert decode_latex("\\mkbibquote{Quoted \\'{e}lan}")? == "“Quoted élan”"
+}
+
+test "upstream resolve.rs tests: commands, escapes, math, and issue_106" {
+    let src1: str = "@misc{t1, title = {\\\"{A}ther und {\"\\LaTeX \"} {\\relax for you\\}}}}"
+    let bib1: Bibliography = Bibliography.parse(src1)?
+    let e1: view Entry = bib1.get("t1") ?? Entry.new("", .Misc)
+    let cs1: [SpannedChunk] = e1.get("title") ?? []
+    assert cs1.len() == 4u64
+    assert cs1[0u64].v == .Normal("Äther und ")
+    assert cs1[1u64].v == .Verbatim("\"LaTeX\"")
+    assert cs1[2u64].v == .Normal(" ")
+    assert cs1[3u64].v == .Verbatim("\\relax for you}")
+
+    let src2: str = r#"@misc{t2, title = {The $11^{th}$ International Conference on How To Make \$\$}}"#
+    let bib2: Bibliography = Bibliography.parse(src2)?
+    let e2: view Entry = bib2.get("t2") ?? Entry.new("", .Misc)
+    let cs2: [SpannedChunk] = e2.get("title") ?? []
+    assert cs2.len() == 3u64
+    assert cs2[0u64].v == .Normal("The ")
+    assert cs2[1u64].v == .Math("11^{th}")
+    assert cs2[2u64].v == .Normal(r#" International Conference on How To Make $$"#)
+
+    let src3: str = "@misc{t3, title = {{C\\textbackslash D} {a\\textasciitilde b}}}"
+    let bib3: Bibliography = Bibliography.parse(src3)?
+    let e3: view Entry = bib3.get("t3") ?? Entry.new("", .Misc)
+    let cs3: [SpannedChunk] = e3.get("title") ?? []
+    assert cs3.len() == 3u64
+    assert cs3[0u64].v == .Verbatim("C\\D")
+    assert cs3[1u64].v == .Normal(" ")
+    assert cs3[2u64].v == .Verbatim("a~b")
+}
+
+test "encode_latex_text produces pure ASCII and roundtrips back to Unicode" {
+    let sample: str = "São Paulo — Café & Müller (Ångström, Søren, Łódź, Œuvre, Straße, $50, 100%, a_b)"
+    let encoded: str = encode_latex_text(sample)
+    assert std.text.is_ascii(encoded)
+    let decoded: str = decode_latex(encoded)?
+    assert decoded == sample
+}

@@ -1,0 +1,391 @@
+/// Typed field parsers for page ranges, integers & Roman numerals, string/chunk lists,
+/// `Pagination`, `EditorType`, `Gender`, and `Language`.
+namespace biblatex
+
+/// Inclusive page range (`start..=end`; a single page `30` has `start == 30 && end == 30`).
+@derive(Copy, Eq, Show)
+pub struct PageRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Creates a `PageRange`.
+@inline
+pub fn PageRange.new(start: u32, end: u32) -> PageRange {
+    PageRange { start, end }
+}
+
+/// Formats a single `PageRange` in BibTeX notation (`10--25` or `30`).
+pub fn PageRange.format(r: PageRange) -> str {
+    if r.start == r.end {
+        "${r.start}"
+    } else {
+        "${r.start}--${r.end}"
+    }
+}
+
+/// Formats a single `PageRange` in CSL-JSON notation (`10-25` or `30`).
+pub fn PageRange.format_csl(r: PageRange) -> str {
+    if r.start == r.end {
+        "${r.start}"
+    } else {
+        "${r.start}-${r.end}"
+    }
+}
+
+/// A parsed list of page ranges (e.g. `10--25, 30, 42-48`).
+@derive(Eq, Show)
+pub struct PageRanges {
+    pub ranges: Vec<PageRange>,
+}
+
+/// Number of page ranges.
+@inline
+pub fn PageRanges.len(pr: PageRanges) -> u64 {
+    pr.ranges.len()
+}
+
+/// True iff there are no page ranges.
+@inline
+pub fn PageRanges.is_empty(pr: PageRanges) -> bool {
+    pr.ranges.is_empty()
+}
+
+/// Formats `PageRanges` as BibTeX text (`10--25, 30, 42--48`).
+pub fn PageRanges.format(pr: PageRanges) -> str {
+    let out: str = ""
+    let n: u64 = pr.ranges.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(pr.ranges[i].format())
+    }
+    out
+}
+
+/// Formats `PageRanges` for CSL-JSON (`10-25, 30, 42-48`).
+pub fn PageRanges.to_csl_string(pr: PageRanges) -> str {
+    let out: str = ""
+    let n: u64 = pr.ranges.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(pr.ranges[i].format_csl())
+    }
+    out
+}
+
+/// Converts `PageRanges` back into `Vec<SpannedChunk>`.
+pub fn PageRanges.to_chunks(pr: PageRanges) -> Vec<SpannedChunk> {
+    [normal_chunk(pr.format())]
+}
+
+/// Parses a single `u32` decimal number at `pos`, advancing `pos`.
+priv fn scan_u32(b: [u8], mut pos: u64, base_offset: u64) -> u32 fails { TypeError } {
+    let n: u64 = b.len()
+    while pos < n && std.text.is_ascii_space(b[pos]) {
+        pos += 1u64
+    }
+    let start: u64 = pos
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < n && std.text.is_ascii_digit(b[pos]) {
+        acc = acc * 10u64 + (b[pos] - '0').to_u64()
+        if acc > 4294967295u64 {
+            fail TypeError.new(Span.new(base_offset + start, base_offset + pos + 1u64), .InvalidNumber)
+        }
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 {
+        fail TypeError.new(Span.new(base_offset + start, base_offset + pos), .InvalidNumber)
+    }
+    acc.to_u32()
+}
+
+/// Consumes a dash separator (`-`, `--`, `---`, `–` U+2013, `—` U+2014) if present.
+priv fn eat_page_dash(b: [u8], mut pos: u64) -> bool {
+    let n: u64 = b.len()
+    if pos < n && b[pos] == '-' {
+        while pos < n && b[pos] == '-' {
+            pos += 1u64
+        }
+        return true
+    }
+    // UTF-8 en-dash (E2 80 93) or em-dash (E2 80 94)
+    if pos + 2u64 < n && b[pos] == 0xe2u8 && b[pos + 1u64] == 0x80u8 && (b[pos + 2u64] == 0x93u8 || b[pos + 2u64] == 0x94u8) {
+        pos += 3u64
+        while pos < n && b[pos] == '-' {
+            pos += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Parses BibTeX/BibLaTeX `pages` field chunks (e.g. `10--25, 30, 42-48`, `325–341`, `1---2`).
+pub fn parse_page_ranges(chunks: [SpannedChunk]) -> PageRanges fails { TypeError } {
+    let parts: Vec<Vec<SpannedChunk>> = split_token_lists(chunks, ",")
+    let ranges: Vec<PageRange> = Vec.with_capacity<PageRange>(parts.len())
+
+    for part in parts {
+        let sp: Span = chunks_span(part)
+        let s: str = format_verbatim(part)
+        let b: [u8] = s
+        let n: u64 = b.len()
+        let pos: u64 = 0u64
+
+        let start_p: u32 = scan_u32(b, mut pos, sp.start)?
+        while pos < n && std.text.is_ascii_space(b[pos]) {
+            pos += 1u64
+        }
+
+        if !eat_page_dash(b, mut pos) {
+            if pos < n {
+                fail TypeError.new(sp, .InvalidNumber)
+            }
+            ranges.push(PageRange.new(start_p, start_p))
+            continue
+        }
+
+        while pos < n && std.text.is_ascii_space(b[pos]) {
+            pos += 1u64
+        }
+        let end_off: u64 = pos
+        let end_p: u32 = scan_u32(b, mut pos, sp.start)?
+        while pos < n && std.text.is_ascii_space(b[pos]) {
+            pos += 1u64
+        }
+        if pos < n {
+            fail TypeError.new(Span.new(sp.start + end_off, sp.end), .InvalidNumber)
+        }
+        ranges.push(PageRange.new(start_p, end_p))
+    }
+
+    PageRanges { ranges }
+}
+
+/// Returns the numeric value of a single Roman numeral ASCII letter, or `0` if invalid.
+priv fn roman_digit_val(b: u8) -> i64 {
+    let u: u8 = std.text.ascii_upper(b)
+    if u == 'I' { 1i64 }
+    else if u == 'V' { 5i64 }
+    else if u == 'X' { 10i64 }
+    else if u == 'L' { 50i64 }
+    else if u == 'C' { 100i64 }
+    else if u == 'D' { 500i64 }
+    else if u == 'M' { 1000i64 }
+    else { 0i64 }
+}
+
+/// Parses a standard Roman numeral (`1..=3999`, case-insensitive), returning `.None` if malformed.
+pub fn parse_roman_numeral(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 || n > 15u64 {
+        return .None
+    }
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let v1: i64 = roman_digit_val(b[i])
+        if v1 == 0i64 {
+            return .None
+        }
+        if i + 1u64 < n {
+            let v2: i64 = roman_digit_val(b[i + 1u64])
+            if v2 == 0i64 {
+                return .None
+            }
+            if v1 < v2 {
+                // Valid subtractive pairs: IV, IX, XL, XC, CD, CM
+                let valid_sub: bool = (v1 == 1i64 && (v2 == 5i64 || v2 == 10i64))
+                    || (v1 == 10i64 && (v2 == 50i64 || v2 == 100i64))
+                    || (v1 == 100i64 && (v2 == 500i64 || v2 == 1000i64))
+                if !valid_sub {
+                    return .None
+                }
+                total += v2 - v1
+                i += 2u64
+                continue
+            }
+        }
+        total += v1
+        i += 1u64
+    }
+    if total >= 1i64 && total <= 3999i64 { .Some(total) } else { .None }
+}
+
+/// Parses a signed decimal integer or Roman numeral from `chunks`.
+pub fn parse_i64(chunks: [SpannedChunk]) -> i64 fails { TypeError } {
+    let span: Span = chunks_span(chunks)
+    let raw: str = format_verbatim(chunks)
+    let trimmed: view str = trim_ws_view(raw)
+    if trimmed.len() == 0u64 {
+        fail TypeError.new(span, .MissingNumber)
+    }
+    let dec_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+    match dec_opt {
+        .Some(v) => v,
+        .None => match parse_roman_numeral(trimmed) {
+            .Some(rv) => rv,
+            .None => fail TypeError.new(span, .InvalidNumber),
+        },
+    }
+}
+
+/// Parses a comma-separated list of strings (e.g. `keywords`, `ids`, `xdata`, `xref`).
+pub fn parse_string_list(chunks: [SpannedChunk]) -> Vec<str> {
+    let parts: Vec<Vec<SpannedChunk>> = split_token_lists(chunks, ",")
+    let out: Vec<str> = Vec.with_capacity<str>(parts.len())
+    for p in parts {
+        let txt: str = format_verbatim(p)
+        let tv: view str = trim_ws_view(txt)
+        if tv.len() > 0u64 || parts.len() > 1u64 {
+            out.push(tv.to_owned())
+        }
+    }
+    out
+}
+
+/// Parses an `and`-separated list of chunk sequences (e.g. `publisher`, `organization`).
+pub fn parse_chunk_list(chunks: [SpannedChunk]) -> Vec<Vec<SpannedChunk>> {
+    split_token_lists_with_kw(chunks, "and")
+}
+
+/// Parses a `Pagination` value from `chunks`.
+pub fn parse_pagination(chunks: [SpannedChunk]) -> Pagination fails { TypeError } {
+    let span: Span = chunks_span(chunks)
+    let raw: str = format_verbatim(chunks)
+    let s: view str = trim_ws_view(raw)
+    if std.text.eq_ignore_ascii_case(s, "page") { return .Page }
+    if std.text.eq_ignore_ascii_case(s, "column") { return .Column }
+    if std.text.eq_ignore_ascii_case(s, "line") { return .Line }
+    if std.text.eq_ignore_ascii_case(s, "verse") { return .Verse }
+    if std.text.eq_ignore_ascii_case(s, "section") { return .Section }
+    if std.text.eq_ignore_ascii_case(s, "paragraph") { return .Paragraph }
+    fail TypeError.new(span, .UnknownPagination)
+}
+
+/// Parses an `EditorType` value from `chunks` (unrecognized roles map to `EditorType.Unknown`).
+pub fn parse_editor_type(chunks: [SpannedChunk]) -> EditorType {
+    let raw: str = format_verbatim(chunks)
+    let s: view str = trim_ws_view(raw)
+    if std.text.eq_ignore_ascii_case(s, "editor") { return .Editor }
+    if std.text.eq_ignore_ascii_case(s, "compiler") { return .Compiler }
+    if std.text.eq_ignore_ascii_case(s, "founder") { return .Founder }
+    if std.text.eq_ignore_ascii_case(s, "continuator") { return .Continuator }
+    if std.text.eq_ignore_ascii_case(s, "redactor") { return .Redactor }
+    if std.text.eq_ignore_ascii_case(s, "reviser") { return .Reviser }
+    if std.text.eq_ignore_ascii_case(s, "collaborator") { return .Collaborator }
+    if std.text.eq_ignore_ascii_case(s, "organizer") { return .Organizer }
+    if std.text.eq_ignore_ascii_case(s, "director") { return .Director }
+    .Unknown(std.text.ascii_lower_str(s.to_owned()))
+}
+
+/// Parses a two-letter BibLaTeX `Gender` code (`sf`, `sm`, `sn`, `pf`, `pm`, `pn`).
+pub fn parse_gender(chunks: [SpannedChunk]) -> Gender fails { TypeError } {
+    let span: Span = chunks_span(chunks)
+    let raw: str = format_verbatim(chunks)
+    let s: view str = trim_ws_view(raw)
+    if std.text.eq_ignore_ascii_case(s, "sf") { return .SingularFemale }
+    if std.text.eq_ignore_ascii_case(s, "sm") { return .SingularMale }
+    if std.text.eq_ignore_ascii_case(s, "sn") { return .SingularNeuter }
+    if std.text.eq_ignore_ascii_case(s, "pf") { return .PluralFemale }
+    if std.text.eq_ignore_ascii_case(s, "pm") { return .PluralMale }
+    if std.text.eq_ignore_ascii_case(s, "pn") { return .PluralNeuter }
+    fail TypeError.new(span, .UnknownGender)
+}
+
+/// Parses a single BibLaTeX `Language` identifier from `s`.
+pub fn parse_language_str(s: str) -> Option<Language> {
+    let t: view str = trim_ws_view(s)
+    if std.text.eq_ignore_ascii_case(t, "basque") { return .Some(.Basque) }
+    if std.text.eq_ignore_ascii_case(t, "bulgarian") { return .Some(.Bulgarian) }
+    if std.text.eq_ignore_ascii_case(t, "catalan") { return .Some(.Catalan) }
+    if std.text.eq_ignore_ascii_case(t, "croatian") { return .Some(.Croatian) }
+    if std.text.eq_ignore_ascii_case(t, "czech") { return .Some(.Czech) }
+    if std.text.eq_ignore_ascii_case(t, "danish") { return .Some(.Danish) }
+    if std.text.eq_ignore_ascii_case(t, "dutch") { return .Some(.Dutch) }
+    if std.text.eq_ignore_ascii_case(t, "american")
+        || std.text.eq_ignore_ascii_case(t, "usenglish")
+        || std.text.eq_ignore_ascii_case(t, "english")
+    {
+        return .Some(.EnglishUS)
+    }
+    if std.text.eq_ignore_ascii_case(t, "british") || std.text.eq_ignore_ascii_case(t, "ukenglish") {
+        return .Some(.EnglishUK)
+    }
+    if std.text.eq_ignore_ascii_case(t, "canadian") { return .Some(.EnglishCA) }
+    if std.text.eq_ignore_ascii_case(t, "australian") { return .Some(.EnglishAUS) }
+    if std.text.eq_ignore_ascii_case(t, "newzealand") { return .Some(.EnglishNZ) }
+    if std.text.eq_ignore_ascii_case(t, "estonian") { return .Some(.Estonian) }
+    if std.text.eq_ignore_ascii_case(t, "finnish") { return .Some(.Finnish) }
+    if std.text.eq_ignore_ascii_case(t, "french") { return .Some(.French) }
+    if std.text.eq_ignore_ascii_case(t, "german") { return .Some(.German) }
+    if std.text.eq_ignore_ascii_case(t, "austrian") { return .Some(.GermanAT) }
+    if std.text.eq_ignore_ascii_case(t, "swissgerman") { return .Some(.GermanCH) }
+    if std.text.eq_ignore_ascii_case(t, "ngerman") { return .Some(.GermanNew) }
+    if std.text.eq_ignore_ascii_case(t, "naustrian") { return .Some(.GermanATNew) }
+    if std.text.eq_ignore_ascii_case(t, "nswissgerman") { return .Some(.GermanCHNew) }
+    if std.text.eq_ignore_ascii_case(t, "greek") { return .Some(.Greek) }
+    if std.text.eq_ignore_ascii_case(t, "magyar") || std.text.eq_ignore_ascii_case(t, "hungarian") {
+        return .Some(.Hungarian)
+    }
+    if std.text.eq_ignore_ascii_case(t, "icelandic") { return .Some(.Icelandic) }
+    if std.text.eq_ignore_ascii_case(t, "italian") { return .Some(.Italian) }
+    if std.text.eq_ignore_ascii_case(t, "latvian") { return .Some(.Latvian) }
+    if std.text.eq_ignore_ascii_case(t, "lithuanian") { return .Some(.Lithuanian) }
+    if std.text.eq_ignore_ascii_case(t, "marathi") { return .Some(.Marathi) }
+    if std.text.eq_ignore_ascii_case(t, "norsk") { return .Some(.NorwegianBokmal) }
+    if std.text.eq_ignore_ascii_case(t, "nynorsk") { return .Some(.NorwegianNynorsk) }
+    if std.text.eq_ignore_ascii_case(t, "polish") { return .Some(.Polish) }
+    if std.text.eq_ignore_ascii_case(t, "brazil") || std.text.eq_ignore_ascii_case(t, "brazilian") {
+        return .Some(.PortugueseBR)
+    }
+    if std.text.eq_ignore_ascii_case(t, "portuguese") || std.text.eq_ignore_ascii_case(t, "portuges") {
+        return .Some(.Portuguese)
+    }
+    if std.text.eq_ignore_ascii_case(t, "romanian") { return .Some(.Romanian) }
+    if std.text.eq_ignore_ascii_case(t, "russian") { return .Some(.Russian) }
+    if std.text.eq_ignore_ascii_case(t, "serbian") { return .Some(.SerbianLatin) }
+    if std.text.eq_ignore_ascii_case(t, "serbianc") { return .Some(.SerbianCyrillic) }
+    if std.text.eq_ignore_ascii_case(t, "slovak") { return .Some(.Slovak) }
+    if std.text.eq_ignore_ascii_case(t, "slovene") || std.text.eq_ignore_ascii_case(t, "slovenian") {
+        return .Some(.Slovene)
+    }
+    if std.text.eq_ignore_ascii_case(t, "spanish") { return .Some(.Spanish) }
+    if std.text.eq_ignore_ascii_case(t, "swedish") { return .Some(.Swedish) }
+    if std.text.eq_ignore_ascii_case(t, "turkish") { return .Some(.Turkish) }
+    if std.text.eq_ignore_ascii_case(t, "ukrainian") { return .Some(.Ukrainian) }
+    .None
+}
+
+/// Parses a `Permissive<Language>` from `chunks`.
+pub fn parse_permissive_language(chunks: [SpannedChunk]) -> Permissive<Language> {
+    match parse_language_str(format_verbatim(chunks)) {
+        .Some(lang) => .Typed(lang),
+        .None => {
+            let copy: Vec<SpannedChunk> = Vec.with_capacity<SpannedChunk>(chunks.len())
+            for sc in chunks { copy.push(sc.clone()) }
+            .Chunks(move copy)
+        }
+    }
+}
+
+/// Parses an `and`-separated list of `Permissive<Language>` values.
+pub fn parse_languages(chunks: [SpannedChunk]) -> Vec<Permissive<Language>> {
+    let parts: Vec<Vec<SpannedChunk>> = split_token_lists_with_kw(chunks, "and")
+    let out: Vec<Permissive<Language>> = Vec.with_capacity<Permissive<Language>>(parts.len())
+    for p in parts {
+        out.push(parse_permissive_language(p))
+    }
+    out
+}

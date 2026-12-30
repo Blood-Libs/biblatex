@@ -1,0 +1,1754 @@
+/// Core data types, diagnostics, entry types, chunks, and BibLaTeX enums for `biblatex`.
+namespace biblatex
+
+/// Deterministic SipHash-1-3 key used by pure (`caps: []`) `std.SecureMap` indexes.
+@inline
+pub fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x49u8, 0x42u8, 0x4cu8, 0x41u8, 0x54u8, 0x45u8, 0x58u8,
+        0x5fu8, 0x42u8, 0x4cu8, 0x4fu8, 0x4fu8, 0x44u8, 0x30u8, 0x31u8,
+    ])
+}
+
+/// Half-open byte range `[start, end)` in a source document.
+/// Detached spans use `std.u64.MAX` for both bounds and do not index source bytes.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Creates a span from half-open byte offsets `[start, end)`.
+@inline
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Creates a zero-length span at byte offset 0.
+@inline
+pub fn Span.zero() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Creates a detached span (for synthesized values not tied to a source offset).
+@inline
+pub fn Span.detached() -> Span {
+    Span { start: std.u64.MAX, end: std.u64.MAX }
+}
+
+/// Whether this span is detached from source coordinates.
+@inline
+pub fn Span.is_detached(s: Span) -> bool {
+    s.start == std.u64.MAX
+}
+
+/// Whether this span has zero length.
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Byte length of this span.
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Shifts a non-detached span forward by `amount` bytes (saturating).
+@inline
+pub fn Span.offset(s: Span, amount: u64) -> Span {
+    if s.is_detached() {
+        s
+    } else {
+        let ns: u64 = if std.u64.MAX - s.start < amount { std.u64.MAX } else { s.start + amount }
+        let ne: u64 = if std.u64.MAX - s.end < amount { std.u64.MAX } else { s.end + amount }
+        Span { start: ns, end: ne }
+    }
+}
+
+/// Lexical token kinds referenced in `ParseErrorKind`.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Identifier,
+    OpeningBrace,
+    ClosingBrace,
+    OpeningParen,
+    ClosingParen,
+    Comma,
+    QuotationMark,
+    Equals,
+    DecimalPoint,
+    Hash,
+    At,
+}
+
+/// Static human-readable label for a `TokenKind`.
+pub fn TokenKind.label(t: TokenKind) -> str {
+    match t {
+        .Identifier => "identifier",
+        .OpeningBrace => "opening brace '{'",
+        .ClosingBrace => "closing brace '}'",
+        .OpeningParen => "opening parenthesis '('",
+        .ClosingParen => "closing parenthesis ')'",
+        .Comma => "comma ','",
+        .QuotationMark => "double quote '\"'",
+        .Equals => "equals '='",
+        .DecimalPoint => "decimal point '.'",
+        .Hash => "concatenation '#'",
+        .At => "entry marker '@'",
+    }
+}
+
+/// Error conditions while parsing a chunk sequence into a typed BibLaTeX value.
+@derive(Copy, Eq, Show)
+pub enum TypeErrorKind {
+    UndefinedRange,
+    DayOutOfRange,
+    MonthOutOfRange,
+    InvalidNumber,
+    MissingNumber,
+    WrongNumberOfDigits,
+    InvalidFormat,
+    UnknownGender,
+    InvalidIntegerRange,
+    UnknownPagination,
+    UnknownEditorType,
+    UnknownLangId,
+    YearZeroCE,
+}
+
+/// Static human-readable description for a `TypeErrorKind`.
+pub fn TypeErrorKind.message(k: TypeErrorKind) -> str {
+    match k {
+        .UndefinedRange => "date range must not be open on both sides",
+        .DayOutOfRange => "day out of range (must be between 1 and 31)",
+        .MonthOutOfRange => "month out of range (must be between 1 and 12)",
+        .InvalidNumber => "invalid number",
+        .MissingNumber => "missing number",
+        .WrongNumberOfDigits => "wrong number of digits",
+        .InvalidFormat => "invalid format",
+        .UnknownGender => "unknown gender",
+        .InvalidIntegerRange => "invalid integer range",
+        .UnknownPagination => "unknown pagination",
+        .UnknownEditorType => "unknown editor type",
+        .UnknownLangId => "unknown language id",
+        .YearZeroCE => "year 0 CE or BCE does not exist",
+    }
+}
+
+/// Typed field parsing error with its source span.
+@derive(Copy, Eq, Show)
+pub struct TypeError {
+    pub span: Span,
+    pub kind: TypeErrorKind,
+}
+
+/// Creates a `TypeError` with explicit span and kind.
+@inline
+pub fn TypeError.new(span: Span, kind: TypeErrorKind) -> TypeError {
+    TypeError { span, kind }
+}
+
+/// Returns a copy of `e` with its span shifted forward by `amount`.
+@inline
+pub fn TypeError.with_offset(e: TypeError, amount: u64) -> TypeError {
+    TypeError { span: e.span.offset(amount), kind: e.kind }
+}
+
+/// Formats a `TypeError` as a one-line message.
+pub fn TypeError.format(e: TypeError) -> str {
+    "${e.kind.message()} (${e.span.start}..${e.span.end})"
+}
+
+/// Error conditions while lexing, parsing, expanding macros, or resolving cross-references.
+@derive(Eq, Show)
+pub enum ParseErrorKind {
+    UnexpectedEof,
+    Expected(TokenKind),
+    Unexpected(TokenKind),
+    UnknownAbbreviation(str),
+    MalformedCommand,
+    DuplicateKey(str),
+    CircularReference(str),
+    ResolutionError(TypeErrorKind),
+    MaxDepthExceeded,
+    InvalidUtf8,
+}
+
+/// Human-readable description of a `ParseErrorKind`.
+pub fn ParseErrorKind.message(k: ParseErrorKind) -> str {
+    match k {
+        .UnexpectedEof => "unexpected end of input",
+        .Expected(tok) => "expected ${tok.label()}",
+        .Unexpected(tok) => "unexpected ${tok.label()}",
+        .UnknownAbbreviation(abbr) => "unknown abbreviation '${abbr}'",
+        .MalformedCommand => "malformed LaTeX command",
+        .DuplicateKey(key) => "duplicate citation key '${key}'",
+        .CircularReference(key) => "circular reference to '${key}'",
+        .ResolutionError(tk) => "crossref resolution error: ${tk.message()}",
+        .MaxDepthExceeded => "maximum nesting depth exceeded",
+        .InvalidUtf8 => "input is not valid UTF-8",
+    }
+}
+
+/// Structured parse diagnostic with 1-based `line` / `col`, 0-based `byte_offset`, `span`, and `kind`.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+    pub span: Span,
+    pub kind: ParseErrorKind,
+}
+
+/// Computes 1-based `(line, col)` for a 0-based `byte_offset` in `src`.
+pub fn compute_line_col(src: [u8], byte_offset: u64) -> (u64, u64) {
+    let lim: u64 = if byte_offset < src.len() { byte_offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    for i in 0u64..lim {
+        let b: u8 = src[i]
+        if b == '\n' {
+            line += 1u64
+            col = 1u64
+        } else if (b & 0xc0u8) != 0x80u8 {
+            col += 1u64
+        }
+    }
+    (line, col)
+}
+
+/// Constructs a `ParseError` resolving `line` and `col` from `src` and `span.start`.
+pub fn ParseError.at_span(src: [u8], span: Span, move kind: ParseErrorKind) -> ParseError {
+    let off: u64 = if span.is_detached() { 0u64 } else { span.start }
+    let (line, col): (u64, u64) = compute_line_col(src, off)
+    ParseError { line, col, byte_offset: off, span, kind }
+}
+
+/// Constructs a `ParseError` at a single byte offset `pos`.
+pub fn ParseError.at_pos(src: [u8], pos: u64, move kind: ParseErrorKind) -> ParseError {
+    ParseError.at_span(src, Span.new(pos, pos), move kind)
+}
+
+/// Formats a `ParseError` as a human-readable diagnostic string.
+pub fn ParseError.format(e: ParseError) -> str {
+    "${e.kind.message()} at ${e.line}:${e.col} (byte ${e.byte_offset})"
+}
+
+/// Error returned when retrieving or typing a field from an `Entry`.
+@derive(Eq, Show)
+pub enum RetrievalError {
+    Missing(str),
+    TypeError(TypeError),
+}
+
+/// Formats a `RetrievalError` as a human-readable string.
+pub fn RetrievalError.format(e: RetrievalError) -> str {
+    match e {
+        .Missing(f) => "field '${f}' is missing",
+        .TypeError(te) => te.format(),
+    }
+}
+
+/// One semantic part of a BibTeX/BibLaTeX field value.
+@derive(Eq, Show)
+pub enum Chunk {
+    /// Normal text subject to sentence-case formatting and keyword splitting.
+    Normal(str),
+    /// Brace-protected text (`{DNA}`, `{LaTeX}`, `{World Health Organization}`)
+    /// whose capitalization and internal delimiters are preserved.
+    Verbatim(str),
+    /// Inline TeX math delimited by `$...$`.
+    Math(str),
+}
+
+/// Returns a borrowed view of the inner text of `c`.
+@inline
+pub fn Chunk.text(c: Chunk) -> view str {
+    match c {
+        .Normal(s) => s,
+        .Verbatim(s) => s,
+        .Math(s) => s,
+    }
+}
+
+/// True iff `c` is `Chunk.Normal`.
+@inline
+pub fn Chunk.is_normal(c: Chunk) -> bool {
+    c is .Normal(_)
+}
+
+/// True iff `c` is `Chunk.Verbatim`.
+@inline
+pub fn Chunk.is_verbatim(c: Chunk) -> bool {
+    c is .Verbatim(_)
+}
+
+/// True iff `c` is `Chunk.Math`.
+@inline
+pub fn Chunk.is_math(c: Chunk) -> bool {
+    c is .Math(_)
+}
+
+/// A `Chunk` paired with its byte `Span` in the original input.
+@derive(Eq, Show)
+pub struct SpannedChunk {
+    pub v: Chunk,
+    pub span: Span,
+}
+
+/// Constructs a `SpannedChunk` with explicit span.
+@inline
+pub fn SpannedChunk.new(move v: Chunk, span: Span) -> SpannedChunk {
+    SpannedChunk { v, span }
+}
+
+/// Constructs a `SpannedChunk` with span `0..0`.
+@inline
+pub fn SpannedChunk.zero(move v: Chunk) -> SpannedChunk {
+    SpannedChunk { v, span: Span.zero() }
+}
+
+/// Constructs a `SpannedChunk` with a detached span.
+@inline
+pub fn SpannedChunk.detached(move v: Chunk) -> SpannedChunk {
+    SpannedChunk { v, span: Span.detached() }
+}
+
+/// Convenience helper for a detached `Chunk.Normal`.
+@inline
+pub fn normal_chunk(move s: str) -> SpannedChunk {
+    SpannedChunk.detached(Chunk.Normal(move s))
+}
+
+/// Convenience helper for a detached `Chunk.Verbatim`.
+@inline
+pub fn verbatim_chunk(move s: str) -> SpannedChunk {
+    SpannedChunk.detached(Chunk.Verbatim(move s))
+}
+
+/// Convenience helper for a detached `Chunk.Math`.
+@inline
+pub fn math_chunk(move s: str) -> SpannedChunk {
+    SpannedChunk.detached(Chunk.Math(move s))
+}
+
+/// Returns the combined `Span` covering all chunks in `chunks`.
+pub fn chunks_span(chunks: [SpannedChunk]) -> Span {
+    let n: u64 = chunks.len()
+    if n == 0u64 {
+        Span.zero()
+    } else {
+        Span.new(chunks[0u64].span.start, chunks[n - 1u64].span.end)
+    }
+}
+
+/// Whether `c` is Unicode whitespace (ASCII whitespace or common Unicode spaces like NBSP).
+@inline
+pub fn is_unicode_ws(c: u32) -> bool {
+    c == 0x20u32
+        || (c >= 0x09u32 && c <= 0x0du32)
+        || c == 0x85u32
+        || c == 0xa0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202fu32
+        || c == 0x205fu32
+        || c == 0x3000u32
+}
+
+/// Whether a Unicode scalar is uppercase (`c != lower(c)`).
+@inline
+pub fn is_unicode_upper(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c
+}
+
+/// Whether a Unicode scalar is lowercase (`c != upper(c)`).
+@inline
+pub fn is_unicode_lower(c: std.text.Char) -> bool {
+    std.text.upper_char(c) != c
+}
+
+/// Formats `chunks` verbatim, preserving capitalization and `$...$` math delimiters
+/// while normalizing newlines in `Normal` chunks into single spaces.
+pub fn format_verbatim(chunks: [SpannedChunk]) -> str {
+    let out: str = ""
+    let prev_ws: bool = false
+    for sc in chunks {
+        match sc.v {
+            .Normal(s) => {
+                let n: u64 = s.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let d: std.text.Decoded = std.text.decode_char(s, i)
+                    let cp: u32 = d.c
+                    if cp == 0x0au32 || cp == 0x0du32 {
+                        if !prev_ws {
+                            out.push_byte(' ')
+                            prev_ws = true
+                        }
+                    } else {
+                        std.text.push_char(mut out, d.c)
+                        prev_ws = is_unicode_ws(cp)
+                    }
+                    i += d.len
+                }
+            }
+            .Verbatim(s) => {
+                out.push(s)
+                if s.len() > 0u64 {
+                    let last_at: u64 = s.floor_char_boundary(s.len() - 1u64)
+                    let ld: std.text.Decoded = std.text.decode_char(s, last_at)
+                    prev_ws = is_unicode_ws(ld.c)
+                } else {
+                    prev_ws = false
+                }
+            }
+            .Math(s) => {
+                out.push_byte('$')
+                out.push(s)
+                out.push_byte('$')
+                prev_ws = false
+            }
+        }
+    }
+    out
+}
+
+/// Formats `chunks` in sentence case: the first scalar is uppercased, subsequent
+/// `Normal` scalars are lowercased, `Verbatim` chunks retain their exact casing,
+/// and `Math` chunks are wrapped in `$...$`.
+pub fn format_sentence(chunks: [SpannedChunk]) -> str {
+    let out: str = ""
+    let first: bool = true
+    let prev_ws: bool = false
+    for sc in chunks {
+        match sc.v {
+            .Normal(s) => {
+                let n: u64 = s.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let d: std.text.Decoded = std.text.decode_char(s, i)
+                    let cp: u32 = d.c
+                    if cp == 0x0au32 || cp == 0x0du32 {
+                        if !prev_ws {
+                            out.push_byte(' ')
+                            first = false
+                            prev_ws = true
+                        }
+                    } else {
+                        let mapped: std.text.Char = if first {
+                            std.text.upper_char(d.c)
+                        } else {
+                            std.text.lower_char(d.c)
+                        }
+                        std.text.push_char(mut out, mapped)
+                        first = false
+                        prev_ws = is_unicode_ws(cp)
+                    }
+                    i += d.len
+                }
+            }
+            .Verbatim(s) => {
+                out.push(s)
+                if s.len() > 0u64 {
+                    let last_at: u64 = s.floor_char_boundary(s.len() - 1u64)
+                    let ld: std.text.Decoded = std.text.decode_char(s, last_at)
+                    prev_ws = is_unicode_ws(ld.c)
+                } else {
+                    prev_ws = false
+                }
+            }
+            .Math(s) => {
+                out.push_byte('$')
+                out.push(s)
+                out.push_byte('$')
+                prev_ws = false
+            }
+        }
+        first = false
+    }
+    out
+}
+
+/// Converts a slice of `SpannedChunk` to plain Unicode text.
+/// Preserves `Verbatim` text and unwraps `Normal` newlines cleanly (math kept as `$...$`).
+@inline
+pub fn chunks_to_plain_text(chunks: [SpannedChunk]) -> str {
+    format_verbatim(chunks)
+}
+
+/// Flattens adjacent `Normal`+`Normal` and `Verbatim`+`Verbatim` chunks in place.
+pub fn flatten_chunks(mut chunks: Vec<SpannedChunk>) {
+    if chunks.len() <= 1u64 {
+        return ()
+    }
+    let out: Vec<SpannedChunk> = Vec.with_capacity<SpannedChunk>(chunks.len())
+    for sc in move std.mem.take(mut chunks) {
+        if out.len() == 0u64 {
+            out.push(move sc)
+        } else {
+            let last_idx: u64 = out.len() - 1u64
+            let can_merge: bool = match (out[last_idx].v, sc.v) {
+                (.Normal(_), .Normal(_)) => true,
+                (.Verbatim(_), .Verbatim(_)) => true,
+                _ => false,
+            }
+            if can_merge {
+                let prev: SpannedChunk = std.Vec.pop(mut out) catch { NotFound {} => sc.clone() }
+                let merged_span: Span = Span.new(prev.span.start, sc.span.end)
+                match (prev.v, sc.v) {
+                    (.Normal(a), .Normal(b)) => {
+                        let s: str = a.clone()
+                        s.push(b)
+                        out.push(SpannedChunk.new(Chunk.Normal(move s), merged_span))
+                    }
+                    (.Verbatim(a), .Verbatim(b)) => {
+                        let s: str = a.clone()
+                        s.push(b)
+                        out.push(SpannedChunk.new(Chunk.Verbatim(move s), merged_span))
+                    }
+                    _ => {
+                        out.push(move prev)
+                        out.push(move sc)
+                    }
+                }
+            } else {
+                out.push(move sc)
+            }
+        }
+    }
+    chunks = move out
+}
+
+/// Counts occurrences of ASCII byte `needle` inside `Chunk.Normal` items only.
+pub fn count_normal_byte(chunks: [SpannedChunk], needle: u8) -> u64 {
+    let total: u64 = 0u64
+    for sc in chunks {
+        if sc.v is .Normal(s) {
+            let n: u64 = s.len()
+            for i in 0u64..n {
+                if s.byte(i) == needle {
+                    total += 1u64
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Trims leading ASCII/Unicode whitespace from `s` and returns `(trimmed_view, removed_bytes)`.
+pub fn trim_start_with_diff(s: str) -> (view str, u64) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !is_unicode_ws(d.c) {
+            break
+        }
+        i += d.len
+    }
+    (s[i..n], i)
+}
+
+/// Trims trailing ASCII/Unicode whitespace from `s` and returns `trimmed_view`.
+pub fn trim_end_view(s: str) -> view str {
+    let n: u64 = s.len()
+    let end: u64 = n
+    while end > 0u64 {
+        let prev: u64 = s.floor_char_boundary(end - 1u64)
+        let d: std.text.Decoded = std.text.decode_char(s, prev)
+        if !is_unicode_ws(d.c) {
+            break
+        }
+        end = prev
+    }
+    s[0u64..end]
+}
+
+/// Trims leading and trailing whitespace from `s` and returns a zero-copy `view str`.
+pub fn trim_ws_view(s: str) -> view str {
+    let (after_start, _): (view str, u64) = trim_start_with_diff(s)
+    trim_end_view(after_start)
+}
+
+/// Joins a list of chunk vectors with a `Chunk.Normal(sep)` separator between elements.
+pub fn join_chunk_vecs(lists: [Vec<SpannedChunk>], sep: str) -> Vec<SpannedChunk> {
+    let out: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
+    let n: u64 = lists.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(normal_chunk(sep.clone()))
+        }
+        let item: view Vec<SpannedChunk> = lists[i]
+        for sc in item {
+            out.push(sc.clone())
+        }
+    }
+    out
+}
+
+/// Splits `chunks` into sub-lists on literal occurrences of `delim` inside `Chunk.Normal`.
+/// Verbatim and Math chunks are never split.
+pub fn split_token_lists(chunks: [SpannedChunk], delim: str) -> Vec<Vec<SpannedChunk>> {
+    let out: Vec<Vec<SpannedChunk>> = Vec.new<Vec<SpannedChunk>>()
+    let latest: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
+    let dlen: u64 = delim.len()
+
+    for sc in chunks {
+        match sc.v {
+            .Normal(s) => {
+                let target_start: u64 = 0u64
+                let n: u64 = s.len()
+                let span_base: u64 = sc.span.start
+                let detached: bool = sc.span.is_detached()
+                loop (pos: u64 = target_start) {
+                    let found_opt: Option<u64> = try {
+                        .Some(s.find_from(delim, pos)?)
+                    } catch {
+                        NotFound {} => .None
+                    }
+                    match found_opt {
+                        .Some(idx) => {
+                            let piece: view str = trim_end_view(s[pos..idx])
+                            let piece_span: Span = if detached {
+                                Span.detached()
+                            } else {
+                                Span.new(span_base + pos, span_base + idx)
+                            }
+                            latest.push(SpannedChunk.new(Chunk.Normal(piece.to_owned()), piece_span))
+                            out.push(move latest)
+                            latest = Vec.new<SpannedChunk>()
+                            let next_raw: u64 = idx + dlen
+                            let (_, trimmed): (view str, u64) = trim_start_with_diff(s[next_raw..n])
+                            continue(next_raw + trimmed)
+                        }
+                        .None => {
+                            let rest: view str = s[pos..n]
+                            let rest_span: Span = if detached {
+                                Span.detached()
+                            } else {
+                                Span.new(span_base + pos, sc.span.end)
+                            }
+                            latest.push(SpannedChunk.new(Chunk.Normal(rest.to_owned()), rest_span))
+                            break
+                        }
+                    }
+                }
+            }
+            _ => {
+                latest.push(sc.clone())
+            }
+        }
+    }
+    out.push(move latest)
+    out
+}
+
+/// Trims boundary whitespace from the first and last `Normal` chunks of `latest`.
+priv fn sanitize_token_list(mut latest: Vec<SpannedChunk>) {
+    let n: u64 = latest.len()
+    if n == 0u64 {
+        return ()
+    }
+    if latest[0u64].v is .Normal(s0) {
+        let (trimmed, diff): (view str, u64) = trim_start_with_diff(s0)
+        if diff > 0u64 {
+            let owned: str = trimmed.to_owned()
+            let sp: Span = if latest[0u64].span.is_detached() {
+                Span.detached()
+            } else {
+                Span.new(latest[0u64].span.start + diff, latest[0u64].span.end)
+            }
+            latest[0u64] = SpannedChunk.new(Chunk.Normal(move owned), sp)
+        }
+    }
+    let last_idx: u64 = n - 1u64
+    if latest[last_idx].v is .Normal(sl) {
+        let trimmed: view str = trim_end_view(sl)
+        let new_len: u64 = trimmed.len()
+        if new_len < sl.len() {
+            let owned: str = trimmed.to_owned()
+            let sp: Span = if latest[last_idx].span.is_detached() {
+                Span.detached()
+            } else {
+                Span.new(latest[last_idx].span.start, latest[last_idx].span.start + new_len)
+            }
+            latest[last_idx] = SpannedChunk.new(Chunk.Normal(move owned), sp)
+        }
+    }
+}
+
+/// Checks whether byte offset `pos` in `s` is immediately preceded by whitespace.
+priv fn ends_with_ws(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let prev: u64 = s.floor_char_boundary(n - 1u64)
+    let d: std.text.Decoded = std.text.decode_char(s, prev)
+    is_unicode_ws(d.c)
+}
+
+/// Checks whether `s` starts with whitespace.
+priv fn starts_with_ws(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let d: std.text.Decoded = std.text.decode_char(s, 0u64)
+    is_unicode_ws(d.c)
+}
+
+/// Splits `chunks` along occurrences of `keyword` surrounded by whitespace in `Chunk.Normal`.
+/// Matches `typst/biblatex` semantics (e.g. splitting author/publisher lists on `"and"` while
+/// leaving `{Verbatim}` chunks and words like `"anderson"` or `"Claudeand"` intact).
+pub fn split_token_lists_with_kw(chunks: [SpannedChunk], keyword: str) -> Vec<Vec<SpannedChunk>> {
+    let out: Vec<Vec<SpannedChunk>> = Vec.new<Vec<SpannedChunk>>()
+    let latest: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
+    let klen: u64 = keyword.len()
+    let total_chunks: u64 = chunks.len()
+
+    for chunk_idx in 0u64..total_chunks {
+        let sc: view SpannedChunk = chunks[chunk_idx]
+        match sc.v {
+            .Normal(raw_s) => {
+                let detached: bool = sc.span.is_detached()
+                let base_start: u64 = sc.span.start
+                let s_from: u64 = 0u64
+                let s_to: u64 = raw_s.len()
+                if chunk_idx == 0u64 {
+                    let (_, diff): (view str, u64) = trim_start_with_diff(raw_s)
+                    s_from = diff
+                    if !detached {
+                        base_start = sc.span.start + diff
+                    }
+                }
+                if chunk_idx + 1u64 == total_chunks {
+                    let tv: view str = trim_end_view(raw_s[s_from..s_to])
+                    s_to = s_from + tv.len()
+                }
+                let s: view str = raw_s[s_from..s_to]
+                let slen: u64 = s.len()
+
+                // Walk occurrences of `keyword` inside `s`.
+                let seg_start: u64 = 0u64
+                let cur: str = ""
+                let search_from: u64 = 0u64
+                let cur_span_start: u64 = base_start
+
+                loop (pos: u64 = search_from) {
+                    let found_opt: Option<u64> = try {
+                        .Some(s.find_from(keyword, pos)?)
+                    } catch {
+                        NotFound {} => .None
+                    }
+                    match found_opt {
+                        .Some(idx) => {
+                            let before_seg: view str = s[seg_start..idx]
+                            let after_seg: view str = s[idx + klen..slen]
+                            if ends_with_ws(before_seg) && starts_with_ws(after_seg) {
+                                cur.push(before_seg)
+                                let cur_len: u64 = cur.len()
+                                let end_sp: u64 = if detached { std.u64.MAX } else { cur_span_start + cur_len }
+                                let sp: Span = if detached { Span.detached() } else { Span.new(cur_span_start, end_sp) }
+                                latest.push(SpannedChunk.new(Chunk.Normal(move cur), sp))
+                                sanitize_token_list(mut latest)
+                                out.push(move latest)
+                                latest = Vec.new<SpannedChunk>()
+                                cur = ""
+                                if !detached {
+                                    cur_span_start = end_sp + klen
+                                }
+                                seg_start = idx + klen
+                                continue(idx + klen)
+                            } else {
+                                cur.push(before_seg)
+                                cur.push(keyword)
+                                seg_start = idx + klen
+                                continue(idx + klen)
+                            }
+                        }
+                        .None => {
+                            cur.push(s[seg_start..slen])
+                            let cur_len: u64 = cur.len()
+                            let sp: Span = if detached {
+                                Span.detached()
+                            } else {
+                                Span.new(cur_span_start, cur_span_start + cur_len)
+                            }
+                            latest.push(SpannedChunk.new(Chunk.Normal(move cur), sp))
+                            break
+                        }
+                    }
+                }
+            }
+            _ => {
+                latest.push(sc.to_owned())
+            }
+        }
+    }
+
+    sanitize_token_list(mut latest)
+    out.push(move latest)
+    out
+}
+
+/// Splits `src` into two chunk vectors at the first occurrence of ASCII byte `ch` inside a
+/// `Chunk.Normal`. If `omit` is true, `ch` and any immediately following whitespace are dropped.
+pub fn split_at_normal_byte(src: [SpannedChunk], ch: u8, omit: bool) -> (Vec<SpannedChunk>, Vec<SpannedChunk>) {
+    let n: u64 = src.len()
+    let found_chunk: u64 = n
+    let found_byte: u64 = 0u64
+
+    for ci in 0u64..n {
+        if src[ci].v is .Normal(s) {
+            let slen: u64 = s.len()
+            for bi in 0u64..slen {
+                if s.byte(bi) == ch {
+                    found_chunk = ci
+                    found_byte = bi
+                    break
+                }
+            }
+            if found_chunk < n {
+                break
+            }
+        }
+    }
+
+    if found_chunk >= n {
+        let copy: Vec<SpannedChunk> = Vec.with_capacity<SpannedChunk>(n)
+        for sc in src {
+            copy.push(sc.clone())
+        }
+        return (copy, Vec.new<SpannedChunk>())
+    }
+
+    let left: Vec<SpannedChunk> = Vec.with_capacity<SpannedChunk>(found_chunk + 1u64)
+    for i in 0u64..found_chunk {
+        left.push(src[i].clone())
+    }
+
+    let right: Vec<SpannedChunk> = Vec.with_capacity<SpannedChunk>(n - found_chunk)
+    let split_item: view SpannedChunk = src[found_chunk]
+    if split_item.v is .Normal(s) {
+        let slen: u64 = s.len()
+        let left_str: view str = trim_end_view(s[0u64..found_byte])
+        let right_raw_start: u64 = if omit { found_byte + 1u64 } else { found_byte }
+        let (right_str, trimmed_right): (view str, u64) = trim_start_with_diff(s[right_raw_start..slen])
+        let detached: bool = split_item.span.is_detached()
+        let left_span: Span = if detached {
+            Span.detached()
+        } else {
+            Span.new(split_item.span.start, split_item.span.start + found_byte)
+        }
+        let right_span: Span = if detached {
+            Span.detached()
+        } else {
+            Span.new(split_item.span.start + right_raw_start + trimmed_right, split_item.span.end)
+        }
+        left.push(SpannedChunk.new(Chunk.Normal(left_str.to_owned()), left_span))
+        right.push(SpannedChunk.new(Chunk.Normal(right_str.to_owned()), right_span))
+    }
+
+    for i in (found_chunk + 1u64)..n {
+        right.push(src[i].clone())
+    }
+    (left, right)
+}
+
+/// Whether `key` (lowercase ASCII) is a BibLaTeX verbatim / URI field where TeX commands,
+/// ligature dashes, and math `$...$` are disabled.
+pub fn is_verbatim_field(key: str) -> bool {
+    key == "file"
+        || key == "doi"
+        || key == "uri"
+        || key == "eprint"
+        || key == "verba"
+        || key == "verbb"
+        || key == "verbc"
+        || key == "pdf"
+        || key == "url"
+        || key == "urlraw"
+}
+
+/// Returns a static canonical lowercase string for common BibTeX/BibLaTeX field names
+/// (zero heap allocations!), falling back to `std.text.ascii_lower_str(raw)` for custom keys.
+pub fn normalize_field_key(raw: str) -> str {
+    if std.text.eq_ignore_ascii_case(raw, "author") { return "author" }
+    if std.text.eq_ignore_ascii_case(raw, "title") { return "title" }
+    if std.text.eq_ignore_ascii_case(raw, "year") { return "year" }
+    if std.text.eq_ignore_ascii_case(raw, "month") { return "month" }
+    if std.text.eq_ignore_ascii_case(raw, "day") { return "day" }
+    if std.text.eq_ignore_ascii_case(raw, "date") { return "date" }
+    if std.text.eq_ignore_ascii_case(raw, "journal") { return "journal" }
+    if std.text.eq_ignore_ascii_case(raw, "journaltitle") { return "journaltitle" }
+    if std.text.eq_ignore_ascii_case(raw, "booktitle") { return "booktitle" }
+    if std.text.eq_ignore_ascii_case(raw, "pages") { return "pages" }
+    if std.text.eq_ignore_ascii_case(raw, "volume") { return "volume" }
+    if std.text.eq_ignore_ascii_case(raw, "number") { return "number" }
+    if std.text.eq_ignore_ascii_case(raw, "publisher") { return "publisher" }
+    if std.text.eq_ignore_ascii_case(raw, "address") { return "address" }
+    if std.text.eq_ignore_ascii_case(raw, "location") { return "location" }
+    if std.text.eq_ignore_ascii_case(raw, "editor") { return "editor" }
+    if std.text.eq_ignore_ascii_case(raw, "doi") { return "doi" }
+    if std.text.eq_ignore_ascii_case(raw, "url") { return "url" }
+    if std.text.eq_ignore_ascii_case(raw, "urldate") { return "urldate" }
+    if std.text.eq_ignore_ascii_case(raw, "isbn") { return "isbn" }
+    if std.text.eq_ignore_ascii_case(raw, "issn") { return "issn" }
+    if std.text.eq_ignore_ascii_case(raw, "note") { return "note" }
+    if std.text.eq_ignore_ascii_case(raw, "abstract") { return "abstract" }
+    if std.text.eq_ignore_ascii_case(raw, "keywords") { return "keywords" }
+    if std.text.eq_ignore_ascii_case(raw, "series") { return "series" }
+    if std.text.eq_ignore_ascii_case(raw, "edition") { return "edition" }
+    if std.text.eq_ignore_ascii_case(raw, "subtitle") { return "subtitle" }
+    if std.text.eq_ignore_ascii_case(raw, "school") { return "school" }
+    if std.text.eq_ignore_ascii_case(raw, "institution") { return "institution" }
+    if std.text.eq_ignore_ascii_case(raw, "organization") { return "organization" }
+    if std.text.eq_ignore_ascii_case(raw, "howpublished") { return "howpublished" }
+    if std.text.eq_ignore_ascii_case(raw, "crossref") { return "crossref" }
+    if std.text.eq_ignore_ascii_case(raw, "xdata") { return "xdata" }
+    if std.text.eq_ignore_ascii_case(raw, "xref") { return "xref" }
+    if std.text.eq_ignore_ascii_case(raw, "ids") { return "ids" }
+    if std.text.eq_ignore_ascii_case(raw, "type") { return "type" }
+    if std.text.eq_ignore_ascii_case(raw, "chapter") { return "chapter" }
+    if std.text.eq_ignore_ascii_case(raw, "file") { return "file" }
+    if std.text.eq_ignore_ascii_case(raw, "eprint") { return "eprint" }
+    if std.text.eq_ignore_ascii_case(raw, "eprinttype") { return "eprinttype" }
+    if std.text.eq_ignore_ascii_case(raw, "eprintclass") { return "eprintclass" }
+    if std.text.eq_ignore_ascii_case(raw, "archiveprefix") { return "archiveprefix" }
+    if std.text.eq_ignore_ascii_case(raw, "primaryclass") { return "primaryclass" }
+    if std.text.eq_ignore_ascii_case(raw, "language") { return "language" }
+    if std.text.eq_ignore_ascii_case(raw, "langid") { return "langid" }
+    if std.text.eq_ignore_ascii_case(raw, "version") { return "version" }
+    if std.text.eq_ignore_ascii_case(raw, "translator") { return "translator" }
+    if std.text.eq_ignore_ascii_case(raw, "pagination") { return "pagination" }
+    if std.text.eq_ignore_ascii_case(raw, "bookpagination") { return "bookpagination" }
+    if std.text.eq_ignore_ascii_case(raw, "editortype") { return "editortype" }
+    if std.text.eq_ignore_ascii_case(raw, "editora") { return "editora" }
+    if std.text.eq_ignore_ascii_case(raw, "editoratype") { return "editoratype" }
+    if std.text.eq_ignore_ascii_case(raw, "editorb") { return "editorb" }
+    if std.text.eq_ignore_ascii_case(raw, "editorbtype") { return "editorbtype" }
+    if std.text.eq_ignore_ascii_case(raw, "editorc") { return "editorc" }
+    if std.text.eq_ignore_ascii_case(raw, "editorctype") { return "editorctype" }
+    if std.text.eq_ignore_ascii_case(raw, "gender") { return "gender" }
+    if std.text.eq_ignore_ascii_case(raw, "volumes") { return "volumes" }
+    if std.text.eq_ignore_ascii_case(raw, "pagetotal") { return "pagetotal" }
+    if std.text.eq_ignore_ascii_case(raw, "issue") { return "issue" }
+    if std.text.eq_ignore_ascii_case(raw, "eventtitle") { return "eventtitle" }
+    if std.text.eq_ignore_ascii_case(raw, "eventdate") { return "eventdate" }
+    if std.text.eq_ignore_ascii_case(raw, "origdate") { return "origdate" }
+    if std.text.eq_ignore_ascii_case(raw, "venue") { return "venue" }
+    if std.text.eq_ignore_ascii_case(raw, "shorttitle") { return "shorttitle" }
+    if std.text.eq_ignore_ascii_case(raw, "shortjournal") { return "shortjournal" }
+    if std.text.eq_ignore_ascii_case(raw, "maintitle") { return "maintitle" }
+    if std.text.eq_ignore_ascii_case(raw, "mainsubtitle") { return "mainsubtitle" }
+    if std.text.eq_ignore_ascii_case(raw, "maintitleaddon") { return "maintitleaddon" }
+    if std.text.eq_ignore_ascii_case(raw, "booksubtitle") { return "booksubtitle" }
+    if std.text.eq_ignore_ascii_case(raw, "booktitleaddon") { return "booktitleaddon" }
+    if std.text.eq_ignore_ascii_case(raw, "journalsubtitle") { return "journalsubtitle" }
+    if std.text.eq_ignore_ascii_case(raw, "addendum") { return "addendum" }
+    if std.text.eq_ignore_ascii_case(raw, "annotation") { return "annotation" }
+    if std.text.eq_ignore_ascii_case(raw, "annote") { return "annote" }
+    if std.text.eq_ignore_ascii_case(raw, "pubstate") { return "pubstate" }
+    std.text.ascii_lower_str(raw)
+}
+
+/// Standard BibTeX and BibLaTeX entry types, plus `Unknown(str)` for custom types.
+@derive(Eq, Show)
+pub enum EntryType {
+    Article,
+    Book,
+    Booklet,
+    InBook,
+    InCollection,
+    InProceedings,
+    Manual,
+    MastersThesis,
+    PhdThesis,
+    Misc,
+    Proceedings,
+    TechReport,
+    Unpublished,
+    MvBook,
+    BookInBook,
+    SuppBook,
+    Periodical,
+    SuppPeriodical,
+    Collection,
+    MvCollection,
+    SuppCollection,
+    Reference,
+    MvReference,
+    InReference,
+    MvProceedings,
+    Report,
+    Patent,
+    Thesis,
+    Online,
+    Software,
+    Dataset,
+    Set,
+    XData,
+    Unknown(str),
+}
+
+/// Parses an entry type name case-insensitively without allocating for standard types.
+/// Maps legacy aliases (`conference` -> `InProceedings`, `electronic`/`www` -> `Online`).
+pub fn EntryType.parse(name: str) -> EntryType {
+    if std.text.eq_ignore_ascii_case(name, "article") { return .Article }
+    if std.text.eq_ignore_ascii_case(name, "book") { return .Book }
+    if std.text.eq_ignore_ascii_case(name, "booklet") { return .Booklet }
+    if std.text.eq_ignore_ascii_case(name, "inbook") { return .InBook }
+    if std.text.eq_ignore_ascii_case(name, "incollection") { return .InCollection }
+    if std.text.eq_ignore_ascii_case(name, "inproceedings") { return .InProceedings }
+    if std.text.eq_ignore_ascii_case(name, "conference") { return .InProceedings }
+    if std.text.eq_ignore_ascii_case(name, "manual") { return .Manual }
+    if std.text.eq_ignore_ascii_case(name, "mastersthesis") { return .MastersThesis }
+    if std.text.eq_ignore_ascii_case(name, "phdthesis") { return .PhdThesis }
+    if std.text.eq_ignore_ascii_case(name, "misc") { return .Misc }
+    if std.text.eq_ignore_ascii_case(name, "proceedings") { return .Proceedings }
+    if std.text.eq_ignore_ascii_case(name, "techreport") { return .TechReport }
+    if std.text.eq_ignore_ascii_case(name, "unpublished") { return .Unpublished }
+    if std.text.eq_ignore_ascii_case(name, "mvbook") { return .MvBook }
+    if std.text.eq_ignore_ascii_case(name, "bookinbook") { return .BookInBook }
+    if std.text.eq_ignore_ascii_case(name, "suppbook") { return .SuppBook }
+    if std.text.eq_ignore_ascii_case(name, "periodical") { return .Periodical }
+    if std.text.eq_ignore_ascii_case(name, "suppperiodical") { return .SuppPeriodical }
+    if std.text.eq_ignore_ascii_case(name, "collection") { return .Collection }
+    if std.text.eq_ignore_ascii_case(name, "mvcollection") { return .MvCollection }
+    if std.text.eq_ignore_ascii_case(name, "suppcollection") { return .SuppCollection }
+    if std.text.eq_ignore_ascii_case(name, "reference") { return .Reference }
+    if std.text.eq_ignore_ascii_case(name, "mvreference") { return .MvReference }
+    if std.text.eq_ignore_ascii_case(name, "inreference") { return .InReference }
+    if std.text.eq_ignore_ascii_case(name, "mvproceedings") { return .MvProceedings }
+    if std.text.eq_ignore_ascii_case(name, "report") { return .Report }
+    if std.text.eq_ignore_ascii_case(name, "patent") { return .Patent }
+    if std.text.eq_ignore_ascii_case(name, "thesis") { return .Thesis }
+    if std.text.eq_ignore_ascii_case(name, "online") { return .Online }
+    if std.text.eq_ignore_ascii_case(name, "electronic") { return .Online }
+    if std.text.eq_ignore_ascii_case(name, "www") { return .Online }
+    if std.text.eq_ignore_ascii_case(name, "software") { return .Software }
+    if std.text.eq_ignore_ascii_case(name, "dataset") { return .Dataset }
+    if std.text.eq_ignore_ascii_case(name, "set") { return .Set }
+    if std.text.eq_ignore_ascii_case(name, "xdata") { return .XData }
+    .Unknown(std.text.ascii_lower_str(name))
+}
+
+/// Canonical lowercase BibLaTeX/BibTeX name for `t`.
+pub fn EntryType.as_str(t: EntryType) -> view str {
+    match t {
+        .Article => "article",
+        .Book => "book",
+        .Booklet => "booklet",
+        .InBook => "inbook",
+        .InCollection => "incollection",
+        .InProceedings => "inproceedings",
+        .Manual => "manual",
+        .MastersThesis => "mastersthesis",
+        .PhdThesis => "phdthesis",
+        .Misc => "misc",
+        .Proceedings => "proceedings",
+        .TechReport => "techreport",
+        .Unpublished => "unpublished",
+        .MvBook => "mvbook",
+        .BookInBook => "bookinbook",
+        .SuppBook => "suppbook",
+        .Periodical => "periodical",
+        .SuppPeriodical => "suppperiodical",
+        .Collection => "collection",
+        .MvCollection => "mvcollection",
+        .SuppCollection => "suppcollection",
+        .Reference => "reference",
+        .MvReference => "mvreference",
+        .InReference => "inreference",
+        .MvProceedings => "mvproceedings",
+        .Report => "report",
+        .Patent => "patent",
+        .Thesis => "thesis",
+        .Online => "online",
+        .Software => "software",
+        .Dataset => "dataset",
+        .Set => "set",
+        .XData => "xdata",
+        .Unknown(s) => s,
+    }
+}
+
+/// Whether `t` represents a multi-volume work.
+pub fn EntryType.is_multi_volume(t: EntryType) -> bool {
+    t is .MvBook | .MvCollection | .MvReference | .MvProceedings
+}
+
+/// Whether `t` represents a single-volume composite work.
+pub fn EntryType.is_collection(t: EntryType) -> bool {
+    t is .Book | .Collection | .Periodical | .Reference | .Proceedings
+}
+
+/// Converts `t` into a native BibLaTeX entry type.
+pub fn EntryType.to_biblatex(t: EntryType) -> EntryType {
+    match t {
+        .MastersThesis => .Thesis,
+        .PhdThesis => .Thesis,
+        .TechReport => .Report,
+        .Unknown(_) => .Misc,
+        _ => t.clone(),
+    }
+}
+
+/// Converts `t` into a classic BibTeX entry type.
+pub fn EntryType.to_bibtex(t: EntryType) -> EntryType {
+    match t {
+        .MvBook => .Book,
+        .BookInBook => .InBook,
+        .SuppBook => .InBook,
+        .Periodical => .Misc,
+        .SuppPeriodical => .Article,
+        .Collection => .Proceedings,
+        .MvCollection => .Proceedings,
+        .SuppCollection => .InCollection,
+        .Reference => .Misc,
+        .MvReference => .Misc,
+        .InReference => .InCollection,
+        .MvProceedings => .Proceedings,
+        .Report => .TechReport,
+        .Patent => .Misc,
+        .Thesis => .PhdThesis,
+        .Online => .Misc,
+        .Software => .Misc,
+        .Dataset => .Misc,
+        .Set => .Misc,
+        .XData => .Misc,
+        .Unknown(_) => .Misc,
+        _ => t.clone(),
+    }
+}
+
+/// Maps `t` to a CSL-JSON 1.0.2 item type string.
+pub fn EntryType.to_csl_type(t: EntryType) -> str {
+    match t {
+        .Article | .SuppPeriodical => "article-journal",
+        .Book | .MvBook | .Booklet | .Manual | .Proceedings | .MvProceedings | .Collection | .MvCollection | .Reference | .MvReference => "book",
+        .InBook | .BookInBook | .SuppBook | .InCollection | .SuppCollection => "chapter",
+        .InProceedings => "paper-conference",
+        .InReference => "entry-encyclopedia",
+        .Thesis | .PhdThesis | .MastersThesis => "thesis",
+        .Report | .TechReport => "report",
+        .Patent => "patent",
+        .Online => "webpage",
+        .Software => "software",
+        .Dataset => "dataset",
+        .Unpublished => "manuscript",
+        .Periodical => "article-magazine",
+        .Misc | .Set | .XData | .Unknown(_) => "document",
+    }
+}
+
+/// Optionality mode for `author` and `editor` fields.
+@derive(Copy, Eq, Show)
+pub enum AuthorMode {
+    NoneRequired,
+    OneRequired,
+    BothRequired,
+    AuthorRequired,
+    AuthorRequiredEditorOptional,
+    EditorRequiredAuthorForbidden,
+}
+
+/// Possible author/editor fields accepted under `m`.
+pub fn AuthorMode.possible(m: AuthorMode) -> Vec<str> {
+    match m {
+        .OneRequired | .BothRequired | .AuthorRequiredEditorOptional => ["author", "editor"],
+        .AuthorRequired => ["author"],
+        .EditorRequiredAuthorForbidden => ["editor"],
+        .NoneRequired => Vec.new<str>(),
+    }
+}
+
+/// Optionality mode for `pages` and `chapter` fields.
+@derive(Copy, Eq, Show)
+pub enum PagesChapterMode {
+    None,
+    OneRequired,
+    BothOptional,
+    BothForbidden,
+    PagesOptional,
+    PagesRequired,
+}
+
+/// Possible pages/chapter fields accepted under `m`.
+pub fn PagesChapterMode.possible(m: PagesChapterMode) -> Vec<str> {
+    match m {
+        .OneRequired | .BothOptional => ["pages", "chapter"],
+        .PagesOptional | .PagesRequired => ["pages"],
+        .None | .BothForbidden => Vec.new<str>(),
+    }
+}
+
+/// Field requirements used for `Entry.verify` and `crossref` / `xdata` inheritance.
+@derive(Eq, Show)
+pub struct Requirements {
+    pub required: Vec<str>,
+    pub optional: Vec<str>,
+    pub forbidden: Vec<str>,
+    pub author_eds_field: AuthorMode,
+    pub page_chapter_field: PagesChapterMode,
+    pub needs_date: bool,
+}
+
+/// Returns the BibLaTeX/BibTeX field requirements for `t`.
+pub fn EntryType.requirements(t: EntryType) -> Requirements {
+    match t {
+        .PhdThesis => return EntryType.MastersThesis.requirements(),
+        .SuppPeriodical => return EntryType.Article.requirements(),
+        .BookInBook | .SuppBook => return EntryType.InBook.requirements(),
+        .SuppCollection | .InReference => return EntryType.InCollection.requirements(),
+        .Reference => return EntryType.Collection.requirements(),
+        .MvReference | .Unknown(_) => return EntryType.MvCollection.requirements(),
+        .Software => return EntryType.Misc.requirements(),
+        _ => {}
+    }
+
+    let req: Vec<str> = ["title"]
+    let opt: Vec<str> = [
+        "note", "location", "titleaddon", "subtitle", "url", "urldate",
+        "doi", "eprint", "eprintclass", "eprinttype", "pubstate", "language", "addendum",
+    ]
+    let forb: Vec<str> = Vec.new<str>()
+    let auth: AuthorMode = .AuthorRequired
+    let pages: PagesChapterMode = .None
+    let needs_date: bool = true
+
+    if t.is_multi_volume() {
+        forb.push("maintitle")
+        forb.push("mainsubtitle")
+        forb.push("maintitleaddon")
+        forb.push("part")
+        forb.push("volume")
+    }
+
+    match t {
+        .Article => {
+            req.push("journaltitle")
+            opt = [
+                "note", "titleaddon", "subtitle", "url", "urldate", "doi", "eprint",
+                "eprintclass", "eprinttype", "pubstate", "language", "addendum",
+                "number", "series", "version", "volume", "annotator", "commentator",
+                "translator", "origlanguage", "journalsubtitle", "issue", "issuetitle",
+                "issuesubtitle", "eid", "issn",
+            ]
+            pages = .PagesOptional
+            auth = .AuthorRequiredEditorOptional
+        }
+        .Book => {
+            req.push("publisher")
+            let extra: [str; 18] = [
+                "edition", "number", "series", "part", "volume", "volumes",
+                "annotator", "commentator", "translator", "origlanguage",
+                "afterword", "foreword", "introduction", "maintitle",
+                "mainsubtitle", "maintitleaddon", "isbn", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .OneRequired
+            pages = .BothOptional
+        }
+        .Booklet => {
+            opt.push("howpublished")
+            opt.push("type")
+            opt.push("pagetotal")
+            auth = .OneRequired
+            pages = .BothOptional
+            needs_date = false
+        }
+        .InBook => {
+            req.push("publisher")
+            req.push("booktitle")
+            let extra: [str; 21] = [
+                "bookauthor", "volume", "volumes", "part", "type", "series", "number",
+                "edition", "annotator", "commentator", "translator", "origlanguage",
+                "afterword", "foreword", "introduction", "maintitle", "mainsubtitle",
+                "maintitleaddon", "booksubtitle", "booktitleaddon", "isbn",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            forb.push("pagetotal")
+            auth = .OneRequired
+            pages = .OneRequired
+        }
+        .InCollection => {
+            req.push("publisher")
+            req.push("booktitle")
+            let extra: [str; 20] = [
+                "volume", "type", "series", "number", "edition", "annotator",
+                "commentator", "translator", "origlanguage", "afterword", "foreword",
+                "introduction", "maintitle", "mainsubtitle", "maintitleaddon",
+                "booksubtitle", "booktitleaddon", "part", "volumes", "isbn",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            forb.push("pagetotal")
+            auth = .BothRequired
+            pages = .BothOptional
+        }
+        .InProceedings => {
+            req.push("booktitle")
+            let extra: [str; 17] = [
+                "number", "organization", "series", "volume", "volumes", "part",
+                "publisher", "maintitle", "mainsubtitle", "maintitleaddon",
+                "booksubtitle", "booktitleaddon", "eventtitle", "eventsubtitle",
+                "eventtitleaddon", "venue", "isbn",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            forb.push("pagetotal")
+            pages = .BothOptional
+            auth = .AuthorRequiredEditorOptional
+        }
+        .Manual => {
+            let extra: [str; 8] = [
+                "edition", "organization", "series", "version", "isbn", "publisher",
+                "type", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .OneRequired
+            pages = .BothOptional
+            needs_date = false
+        }
+        .MastersThesis => {
+            req.push("school")
+            opt.push("type")
+            auth = .AuthorRequired
+        }
+        .Misc => {
+            opt = [
+                "note", "titleaddon", "subtitle", "url", "urldate", "doi", "eprint",
+                "eprintclass", "eprinttype", "pubstate", "language", "addendum",
+                "howpublished", "organization", "type",
+            ]
+            auth = .OneRequired
+            needs_date = false
+        }
+        .Proceedings => {
+            let extra: [str; 12] = [
+                "number", "organization", "series", "volume", "volumes", "part",
+                "publisher", "maintitle", "mainsubtitle", "maintitleaddon", "isbn",
+                "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .EditorRequiredAuthorForbidden
+            pages = .BothOptional
+        }
+        .TechReport => {
+            req.push("institution")
+            opt.push("number")
+            opt.push("type")
+        }
+        .Unpublished => {
+            req.push("note")
+            opt = [
+                "titleaddon", "subtitle", "url", "urldate", "doi", "eprint",
+                "eprintclass", "eprinttype", "pubstate", "language", "addendum",
+                "isbn", "howpublished",
+            ]
+            needs_date = false
+        }
+        .MvBook => {
+            let extra: [str; 14] = [
+                "annotator", "commentator", "translator", "origlanguage", "afterword",
+                "foreword", "introduction", "edition", "number", "series", "volumes",
+                "isbn", "publisher", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            pages = .BothOptional
+            auth = .AuthorRequiredEditorOptional
+        }
+        .Periodical => {
+            let extra: [str; 7] = [
+                "issue", "issuetitle", "issuesubtitle", "number", "series", "volume", "issn",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .EditorRequiredAuthorForbidden
+        }
+        .Collection => {
+            let extra: [str; 19] = [
+                "annotator", "commentator", "translator", "origlanguage", "afterword",
+                "foreword", "introduction", "maintitle", "mainsubtitle",
+                "maintitleaddon", "edition", "number", "series", "part", "volume",
+                "volumes", "isbn", "publisher", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .EditorRequiredAuthorForbidden
+            pages = .BothOptional
+        }
+        .MvCollection => {
+            let extra: [str; 14] = [
+                "annotator", "commentator", "translator", "origlanguage", "afterword",
+                "foreword", "introduction", "edition", "number", "series", "volumes",
+                "isbn", "publisher", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .EditorRequiredAuthorForbidden
+            pages = .BothForbidden
+        }
+        .MvProceedings => {
+            let extra: [str; 6] = [
+                "number", "series", "volumes", "publisher", "organization", "pagetotal",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .EditorRequiredAuthorForbidden
+            pages = .BothForbidden
+        }
+        .Report => {
+            req.push("institution")
+            req.push("type")
+            opt.push("number")
+            opt.push("version")
+            opt.push("isrn")
+            opt.push("pagetotal")
+            pages = .BothOptional
+        }
+        .Patent => {
+            req.push("number")
+            opt.push("holder")
+            opt.push("type")
+        }
+        .Thesis => {
+            req.push("institution")
+            req.push("type")
+            opt.push("isbn")
+            opt.push("pagetotal")
+            pages = .BothOptional
+        }
+        .Online => {
+            req.push("url")
+            opt = [
+                "note", "titleaddon", "subtitle", "urldate", "pubstate", "language",
+                "addendum", "organization",
+            ]
+            auth = .OneRequired
+        }
+        .Dataset => {
+            let extra: [str; 7] = [
+                "edition", "type", "series", "number", "version", "organization", "publisher",
+            ]
+            for f in extra { opt.push(f.clone()) }
+            auth = .OneRequired
+        }
+        .Set => {
+            req = ["entryset"]
+            opt = Vec.new<str>()
+            auth = .NoneRequired
+            needs_date = false
+        }
+        .XData => {
+            req = Vec.new<str>()
+            opt = Vec.new<str>()
+            auth = .NoneRequired
+            needs_date = false
+        }
+        _ => {}
+    }
+
+    Requirements {
+        required: req,
+        optional: opt,
+        forbidden: forb,
+        author_eds_field: auth,
+        page_chapter_field: pages,
+        needs_date,
+    }
+}
+
+/// One malformed field finding reported by `Entry.verify`.
+@derive(Eq, Show)
+pub struct MalformedField {
+    pub field: str,
+    pub error: TypeError,
+}
+
+/// Validation report returned by `Entry.verify`.
+@derive(Eq, Show)
+pub struct Report {
+    pub missing: Vec<str>,
+    pub superfluous: Vec<str>,
+    pub malformed: Vec<MalformedField>,
+}
+
+/// True iff the entry has no missing, superfluous, or malformed fields.
+@inline
+pub fn Report.is_ok(r: Report) -> bool {
+    r.missing.is_empty() && r.superfluous.is_empty() && r.malformed.is_empty()
+}
+
+/// Either a strongly typed field value or its raw `Vec<SpannedChunk>` fallback.
+@derive(Eq, Show)
+pub enum Permissive<T> {
+    Typed(T),
+    Chunks(Vec<SpannedChunk>),
+}
+
+/// Pagination schemes defined by BibLaTeX.
+@derive(Copy, Eq, Show)
+pub enum Pagination {
+    Page,
+    Column,
+    Line,
+    Verse,
+    Section,
+    Paragraph,
+}
+
+/// Lowercase BibLaTeX string for a `Pagination` value.
+pub fn Pagination.as_str(p: Pagination) -> str {
+    match p {
+        .Page => "page",
+        .Column => "column",
+        .Line => "line",
+        .Verse => "verse",
+        .Section => "section",
+        .Paragraph => "paragraph",
+    }
+}
+
+/// Role of an editor (`editortype` .. `editorctype`).
+@derive(Eq, Show)
+pub enum EditorType {
+    Editor,
+    Compiler,
+    Founder,
+    Continuator,
+    Redactor,
+    Reviser,
+    Collaborator,
+    Organizer,
+    Director,
+    Unknown(str),
+}
+
+/// Lowercase BibLaTeX string for an `EditorType`.
+pub fn EditorType.as_str(e: EditorType) -> view str {
+    match e {
+        .Editor => "editor",
+        .Compiler => "compiler",
+        .Founder => "founder",
+        .Continuator => "continuator",
+        .Redactor => "redactor",
+        .Reviser => "reviser",
+        .Collaborator => "collaborator",
+        .Organizer => "organizer",
+        .Director => "director",
+        .Unknown(s) => s,
+    }
+}
+
+/// Author/editor grammatical gender codes defined by BibLaTeX (`sf`, `sm`, `sn`, `pf`, `pm`, `pn`).
+@derive(Copy, Eq, Show)
+pub enum Gender {
+    SingularFemale,
+    SingularMale,
+    SingularNeuter,
+    PluralFemale,
+    PluralMale,
+    PluralNeuter,
+}
+
+/// Two-letter BibLaTeX gender code.
+pub fn Gender.code(g: Gender) -> str {
+    match g {
+        .SingularFemale => "sf",
+        .SingularMale => "sm",
+        .SingularNeuter => "sn",
+        .PluralFemale => "pf",
+        .PluralMale => "pm",
+        .PluralNeuter => "pn",
+    }
+}
+
+/// Converts a `Gender` to plural.
+pub fn Gender.plural(g: Gender) -> Gender {
+    match g {
+        .SingularFemale => .PluralFemale,
+        .SingularMale => .PluralMale,
+        .SingularNeuter => .PluralNeuter,
+        _ => g,
+    }
+}
+
+/// Converts a `Gender` to singular.
+pub fn Gender.singular(g: Gender) -> Gender {
+    match g {
+        .PluralFemale => .SingularFemale,
+        .PluralMale => .SingularMale,
+        .PluralNeuter => .SingularNeuter,
+        _ => g,
+    }
+}
+
+/// Coalesces a slice of genders into one summary `Gender`.
+pub fn Gender.coalesce(list: [Gender]) -> Option<Gender> {
+    if list.len() == 0u64 {
+        return .None
+    }
+    if list.len() == 1u64 {
+        return .Some(list[0u64])
+    }
+    let has_f: bool = false
+    let has_m: bool = false
+    let has_n: bool = false
+    for g in list {
+        match g {
+            .SingularFemale | .PluralFemale => { has_f = true }
+            .SingularMale | .PluralMale => { has_m = true }
+            .SingularNeuter | .PluralNeuter => { has_n = true }
+        }
+    }
+    if has_f && !has_m && !has_n {
+        .Some(.PluralFemale)
+    } else if has_m && !has_f && !has_n {
+        .Some(.PluralMale)
+    } else {
+        .Some(.PluralNeuter)
+    }
+}
+
+/// Languages recognized by BibLaTeX (`language` / `langid` fields).
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Basque,
+    Bulgarian,
+    Catalan,
+    Croatian,
+    Czech,
+    Danish,
+    Dutch,
+    EnglishUS,
+    EnglishUK,
+    EnglishCA,
+    EnglishAUS,
+    EnglishNZ,
+    Estonian,
+    Finnish,
+    French,
+    German,
+    GermanAT,
+    GermanCH,
+    GermanNew,
+    GermanATNew,
+    GermanCHNew,
+    Greek,
+    Hungarian,
+    Icelandic,
+    Italian,
+    Latvian,
+    Lithuanian,
+    Marathi,
+    NorwegianBokmal,
+    NorwegianNynorsk,
+    Polish,
+    PortugueseBR,
+    Portuguese,
+    Romanian,
+    Russian,
+    SerbianLatin,
+    SerbianCyrillic,
+    Slovak,
+    Slovene,
+    Spanish,
+    Swedish,
+    Turkish,
+    Ukrainian,
+}
+
+/// English display name for a `Language`.
+pub fn Language.display_name(l: Language) -> str {
+    match l {
+        .Basque => "Basque",
+        .Bulgarian => "Bulgarian",
+        .Catalan => "Catalan",
+        .Croatian => "Croatian",
+        .Czech => "Czech",
+        .Danish => "Danish",
+        .Dutch => "Dutch",
+        .EnglishUS => "American English",
+        .EnglishUK => "British English",
+        .EnglishCA => "Canadian English",
+        .EnglishAUS => "Australian English",
+        .EnglishNZ => "New Zealand English",
+        .Estonian => "Estonian",
+        .Finnish => "Finnish",
+        .French => "French",
+        .German => "German",
+        .GermanAT => "Austrian",
+        .GermanCH => "Swiss German",
+        .GermanNew => "New German",
+        .GermanATNew => "New Austrian",
+        .GermanCHNew => "New Swiss German",
+        .Greek => "Greek",
+        .Hungarian => "Hungarian",
+        .Icelandic => "Icelandic",
+        .Italian => "Italian",
+        .Latvian => "Latvian",
+        .Lithuanian => "Lithuanian",
+        .Marathi => "Marathi",
+        .NorwegianBokmal => "Norwegian (Bokmål)",
+        .NorwegianNynorsk => "Norwegian (Nynorsk)",
+        .Polish => "Polish",
+        .PortugueseBR => "Brazilian Portuguese",
+        .Portuguese => "Portuguese",
+        .Romanian => "Romanian",
+        .Russian => "Russian",
+        .SerbianLatin => "Serbian (Latin)",
+        .SerbianCyrillic => "Serbian (Cyrillic)",
+        .Slovak => "Slovak",
+        .Slovene => "Slovene",
+        .Spanish => "Spanish",
+        .Swedish => "Swedish",
+        .Turkish => "Turkish",
+        .Ukrainian => "Ukrainian",
+    }
+}
+
+/// BCP-47 language tag (compatible with CSL-JSON `language` field).
+pub fn Language.bcp47(l: Language) -> str {
+    match l {
+        .Basque => "eu",
+        .Bulgarian => "bg",
+        .Catalan => "ca",
+        .Croatian => "hr",
+        .Czech => "cs",
+        .Danish => "da",
+        .Dutch => "nl",
+        .EnglishUS => "en-US",
+        .EnglishUK => "en-GB",
+        .EnglishCA => "en-CA",
+        .EnglishAUS => "en-AU",
+        .EnglishNZ => "en-NZ",
+        .Estonian => "et",
+        .Finnish => "fi",
+        .French => "fr",
+        .German | .GermanNew => "de",
+        .GermanAT | .GermanATNew => "de-AT",
+        .GermanCH | .GermanCHNew => "de-CH",
+        .Greek => "el",
+        .Hungarian => "hu",
+        .Icelandic => "is",
+        .Italian => "it",
+        .Latvian => "lv",
+        .Lithuanian => "lt",
+        .Marathi => "mr",
+        .NorwegianBokmal => "nb",
+        .NorwegianNynorsk => "nn",
+        .Polish => "pl",
+        .PortugueseBR => "pt-BR",
+        .Portuguese => "pt-PT",
+        .Romanian => "ro",
+        .Russian => "ru",
+        .SerbianLatin => "sr-Latn",
+        .SerbianCyrillic => "sr-Cyrl",
+        .Slovak => "sk",
+        .Slovene => "sl",
+        .Spanish => "es",
+        .Swedish => "sv",
+        .Turkish => "tr",
+        .Ukrainian => "uk",
+    }
+}

@@ -1,0 +1,185 @@
+/// Property-based roundtrip and fuzz-resilience tests driven by `std.Tape`.
+namespace biblatex
+
+/// Picks an ASCII identifier word from `t`.
+priv fn draw_word(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let len: u64 = t.uint_span(min_len, max_len)
+    let out: str = ""
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alpha.len())
+        let b: u8 = alpha[idx]
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Picks a Latin Unicode string including PT-BR/DE/FR/PL/Nordic diacritics and TeX special chars.
+priv fn draw_unicode_text(mut t: std.Tape, max_len: u64) -> str {
+    let pool: [str; 32] = [
+        "a", "e", "o", " ", "N", "S", "z", "1",
+        "á", "ã", "â", "à", "é", "ê", "í", "ó",
+        "ô", "õ", "ú", "ç", "ñ", "ä", "ö", "ü",
+        "ß", "å", "ø", "ł", "œ", "æ", "&", "%",
+    ]
+    let len: u64 = t.uint_span(1u64, max_len)
+    let out: str = ""
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(32u64)
+        out.push(pool[idx])
+    }
+    out
+}
+
+test "property: encode_latex_text -> decode_latex roundtrip on Unicode strings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sample: str = draw_unicode_text(mut t, 24u64)
+    // Collapse consecutive spaces so whitespace-collapsing semantics of BibTeX align
+    let norm: str = ""
+    let prev_sp: bool = false
+    let n: u64 = sample.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(sample, i)
+        if d.c == 0x20u32 {
+            if !prev_sp {
+                norm.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            std.text.push_char(mut norm, d.c)
+            prev_sp = false
+        }
+        i += d.len
+    }
+    let enc: str = encode_latex_text(norm)
+    assert std.text.is_ascii(enc)
+    let dec: str = decode_latex(enc)?
+    assert dec == norm
+}
+
+test "property: Date format -> parse roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let year: i32 = t.int_span(-500i64, 2100i64).to_i32()
+    let has_month: bool = t.bool()
+    let month: Option<u8> = if has_month { .Some(t.uint_span(1u64, 12u64).to_u8()) } else { .None }
+    let has_day: bool = has_month && t.bool()
+    let day: Option<u8> = match month {
+        .Some(m) => if has_day {
+            let max_d: u64 = days_in_month(m, year).to_u64()
+            .Some(t.uint_span(1u64, max_d).to_u8())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+
+    let dt: Datetime = Datetime { year, month, day, time: .None }
+    let kind: u64 = t.pick(4u64)
+    let dv: DateValue = if kind == 0u64 {
+        .At(dt)
+    } else if kind == 1u64 {
+        .After(dt)
+    } else if kind == 2u64 {
+        .Before(dt)
+    } else {
+        let year2: i32 = t.int_span(-500i64, 2100i64).to_i32()
+        .Between(dt, Datetime { year: year2, month: .None, day: .None, time: .None })
+    }
+
+    let d: Date = Date {
+        value: dv,
+        uncertain: t.bool(),
+        approximate: t.bool(),
+    }
+    let formatted: str = d.format()
+    let reparsed: Date = Date.parse([normal_chunk(formatted)])?
+    assert reparsed == d
+}
+
+test "property: PageRanges format -> parse roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.uint_span(1u64, 5u64)
+    let ranges: Vec<PageRange> = Vec.with_capacity<PageRange>(count)
+    for _ in 0u64..count {
+        let s: u32 = t.uint_span(1u64, 9999u64).to_u32()
+        let span: u32 = t.uint_span(0u64, 200u64).to_u32()
+        ranges.push(PageRange.new(s, s + span))
+    }
+    let pr: PageRanges = PageRanges { ranges }
+    let txt: str = pr.format()
+    let reparsed: PageRanges = parse_page_ranges([normal_chunk(txt)])?
+    assert reparsed == pr
+}
+
+test "property: Bibliography BibLaTeX roundtrip and valid CSL-JSON export" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_entries: u64 = t.uint_span(1u64, 5u64)
+    let bib: Bibliography = Bibliography.new()
+
+    for idx in 0u64..n_entries {
+        let key: str = "k${idx}_${draw_word(mut t, 2u64, 6u64)}"
+        let ty_idx: u64 = t.pick(5u64)
+        let ty: EntryType = if ty_idx == 0u64 {
+            .Article
+        } else if ty_idx == 1u64 {
+            .Book
+        } else if ty_idx == 2u64 {
+            .InProceedings
+        } else if ty_idx == 3u64 {
+            .Online
+        } else {
+            .Misc
+        }
+        let e: Entry = Entry.new(key, ty)
+        let w1: str = draw_word(mut t, 3u64, 8u64)
+        let w2: str = draw_word(mut t, 2u64, 6u64)
+        e.set("title", [normal_chunk("${w1} "), verbatim_chunk(w2), normal_chunk(" study")])
+        let surname: str = draw_word(mut t, 3u64, 8u64)
+        let given: str = draw_word(mut t, 3u64, 7u64)
+        e.set_text("author", "${surname}, ${given}")
+        let yr: u64 = t.uint_span(1950u64, 2026u64)
+        e.set_text("date", "${yr}")
+        let _ = bib.insert(move e)
+    }
+
+    let serialized: str = bib.to_biblatex_string()
+    let reparsed: Bibliography = Bibliography.parse(serialized)?
+    assert reparsed.len() == bib.len()
+    assert reparsed.keys() == bib.keys()
+
+    // CSL-JSON must always decode cleanly as an array of length n_entries
+    let csl: str = bib.to_csl_json()
+    let val: std.json.Value = std.json.decode<std.json.Value>(csl)?
+    if val is .List(arr) {
+        assert arr.len() == bib.len()
+    } else {
+        assert false
+    }
+}
+
+test "property: arbitrary fuzzed byte inputs never trap parse_bibliography_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8] = "@article{k,a={b\"c}\\'e$$x$$#m%z\n}()0123456789.,= ~-`"
+    let len: u64 = t.uint_span(0u64, 80u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        let pick: u64 = t.pick(alphabet.len() + 2u64)
+        if pick < alphabet.len() {
+            buf.push(alphabet[pick])
+        } else {
+            // Also inject occasional high bytes to exercise UTF-8 validation
+            buf.push(t.uint_span(0x80u64, 0xffu64).to_u8())
+        }
+    }
+    let ok_or_err: bool = try {
+        let bib: Bibliography = Bibliography.parse_bytes(buf.view_of())?
+        let _ = bib.to_biblatex_string()
+        true
+    } catch {
+        ParseError { .. } => true
+    }
+    assert ok_or_err
+}

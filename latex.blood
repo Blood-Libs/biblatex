@@ -1,0 +1,838 @@
+/// Complete LaTeX-to-Unicode diacritic & symbol decoder and reverse ASCII LaTeX encoder.
+namespace biblatex
+
+/// Whether Unicode scalar `c` can be backslash-escaped in BibTeX / BibLaTeX.
+/// In `read_char` mode, `:` is also unescaped for Zotero verbatim-field compatibility.
+priv fn is_escapable(c: u32, verb: bool, read_char: bool) -> bool {
+    if c == 0x7bu32 || c == 0x7du32 || c == 0x5cu32 {
+        return true
+    }
+    if !verb {
+        if c == 0x7eu32
+            || c == 0x5eu32
+            || c == 0x23u32
+            || c == 0x26u32
+            || c == 0x25u32
+            || c == 0x24u32
+            || c == 0x5fu32
+        {
+            return true
+        }
+    }
+    read_char && c == 0x3au32
+}
+
+/// Whether `c` is a single-character LaTeX command that automatically terminates.
+/// When `ws` is true (whitespace followed the command name), single-letter accent commands
+/// like `\c c`, `\u a`, `\v s`, `\H o`, `\r a`, `\d a`, `\b b`, `\k a` also take the next scalar.
+pub fn is_single_char_cmd(c: u32, ws: bool) -> bool {
+    if c == 0x22u32
+        || c == 0xb4u32
+        || c == 0x60u32
+        || c == 0x27u32
+        || c == 0x5eu32
+        || c == 0x7eu32
+        || c == 0x3du32
+        || c == 0x2eu32
+        || c == 0x5cu32
+        || c == 0x2du32
+    {
+        return true
+    }
+    ws && (c == 0x62u32
+        || c == 0x63u32
+        || c == 0x64u32
+        || c == 0x48u32
+        || c == 0x6bu32
+        || c == 0x72u32
+        || c == 0x75u32
+        || c == 0x76u32)
+}
+
+/// Composes a base Unicode scalar with a combining diacritic mark into its NFC precomposed
+/// Latin code point when one exists in Unicode, or `.None` to fall back to `base + combine`.
+pub fn compose_diacritic(base: u32, combine: u32) -> Option<u32> {
+    match combine {
+        // U+0300 COMBINING GRAVE ACCENT (\`)
+        0x0300u32 => match base {
+            0x41u32 => .Some(0x00c0u32), // À
+            0x45u32 => .Some(0x00c8u32), // È
+            0x49u32 => .Some(0x00ccu32), // Ì
+            0x4eu32 => .Some(0x01f8u32), // Ǹ
+            0x4fu32 => .Some(0x00d2u32), // Ò
+            0x55u32 => .Some(0x00d9u32), // Ù
+            0x57u32 => .Some(0x1e80u32), // Ẁ
+            0x59u32 => .Some(0x1ef2u32), // Ỳ
+            0x61u32 => .Some(0x00e0u32), // à
+            0x65u32 => .Some(0x00e8u32), // è
+            0x69u32 => .Some(0x00ecu32), // ì
+            0x6eu32 => .Some(0x01f9u32), // ǹ
+            0x6fu32 => .Some(0x00f2u32), // ò
+            0x75u32 => .Some(0x00f9u32), // ù
+            0x77u32 => .Some(0x1e81u32), // ẁ
+            0x79u32 => .Some(0x1ef3u32), // ỳ
+            _ => .None,
+        }
+        // U+0301 COMBINING ACUTE ACCENT (\')
+        0x0301u32 => match base {
+            0x41u32 => .Some(0x00c1u32), // Á
+            0x43u32 => .Some(0x0106u32), // Ć
+            0x45u32 => .Some(0x00c9u32), // É
+            0x47u32 => .Some(0x01f4u32), // Ǵ
+            0x49u32 => .Some(0x00cdu32), // Í
+            0x4bu32 => .Some(0x1e30u32), // Ḱ
+            0x4cu32 => .Some(0x0139u32), // Ĺ
+            0x4du32 => .Some(0x1e3eu32), // Ḿ
+            0x4eu32 => .Some(0x0143u32), // Ń
+            0x4fu32 => .Some(0x00d3u32), // Ó
+            0x50u32 => .Some(0x1e54u32), // Ṕ
+            0x52u32 => .Some(0x0154u32), // Ŕ
+            0x53u32 => .Some(0x015au32), // Ś
+            0x55u32 => .Some(0x00dau32), // Ú
+            0x57u32 => .Some(0x1e82u32), // Ẃ
+            0x59u32 => .Some(0x00ddu32), // Ý
+            0x5au32 => .Some(0x0179u32), // Ź
+            0x00c6u32 => .Some(0x01fcu32), // Ǽ
+            0x00d8u32 => .Some(0x01feu32), // Ǿ
+            0x61u32 => .Some(0x00e1u32), // á
+            0x63u32 => .Some(0x0107u32), // ć
+            0x65u32 => .Some(0x00e9u32), // é
+            0x67u32 => .Some(0x01f5u32), // ǵ
+            0x69u32 => .Some(0x00edu32), // í
+            0x6bu32 => .Some(0x1e31u32), // ḱ
+            0x6cu32 => .Some(0x013au32), // ĺ
+            0x6du32 => .Some(0x1e3fu32), // ḿ
+            0x6eu32 => .Some(0x0144u32), // ń
+            0x6fu32 => .Some(0x00f3u32), // ó
+            0x70u32 => .Some(0x1e55u32), // ṕ
+            0x72u32 => .Some(0x0155u32), // ŕ
+            0x73u32 => .Some(0x015bu32), // ś
+            0x75u32 => .Some(0x00fau32), // ú
+            0x77u32 => .Some(0x1e83u32), // ẃ
+            0x79u32 => .Some(0x00fdu32), // ý
+            0x7au32 => .Some(0x017au32), // ź
+            0x00e6u32 => .Some(0x01fdu32), // ǽ
+            0x00f8u32 => .Some(0x01ffu32), // ǿ
+            _ => .None,
+        }
+        // U+0302 COMBINING CIRCUMFLEX ACCENT (\^)
+        0x0302u32 => match base {
+            0x41u32 => .Some(0x00c2u32), // Â
+            0x43u32 => .Some(0x0108u32), // Ĉ
+            0x45u32 => .Some(0x00cau32), // Ê
+            0x47u32 => .Some(0x011cu32), // Ĝ
+            0x48u32 => .Some(0x0124u32), // Ĥ
+            0x49u32 => .Some(0x00ceu32), // Î
+            0x4au32 => .Some(0x0134u32), // Ĵ
+            0x4fu32 => .Some(0x00d4u32), // Ô
+            0x53u32 => .Some(0x015cu32), // Ŝ
+            0x55u32 => .Some(0x00dbu32), // Û
+            0x57u32 => .Some(0x0174u32), // Ŵ
+            0x59u32 => .Some(0x0176u32), // Ŷ
+            0x5au32 => .Some(0x1e90u32), // Ẑ
+            0x61u32 => .Some(0x00e2u32), // â
+            0x63u32 => .Some(0x0109u32), // ĉ
+            0x65u32 => .Some(0x00eau32), // ê
+            0x67u32 => .Some(0x011du32), // ĝ
+            0x68u32 => .Some(0x0125u32), // ĥ
+            0x69u32 => .Some(0x00eeu32), // î
+            0x6au32 => .Some(0x0135u32), // ĵ
+            0x6fu32 => .Some(0x00f4u32), // ô
+            0x73u32 => .Some(0x015du32), // ŝ
+            0x75u32 => .Some(0x00fbu32), // û
+            0x77u32 => .Some(0x0175u32), // ŵ
+            0x79u32 => .Some(0x0177u32), // ŷ
+            0x7au32 => .Some(0x1e91u32), // ẑ
+            _ => .None,
+        }
+        // U+0303 COMBINING TILDE (\~)
+        0x0303u32 => match base {
+            0x41u32 => .Some(0x00c3u32), // Ã
+            0x45u32 => .Some(0x1ebcu32), // Ẽ
+            0x49u32 => .Some(0x0128u32), // Ĩ
+            0x4eu32 => .Some(0x00d1u32), // Ñ
+            0x4fu32 => .Some(0x00d5u32), // Õ
+            0x55u32 => .Some(0x0168u32), // Ũ
+            0x56u32 => .Some(0x1e7cu32), // Ṽ
+            0x59u32 => .Some(0x1ef8u32), // Ỹ
+            0x61u32 => .Some(0x00e3u32), // ã
+            0x65u32 => .Some(0x1ebdu32), // ẽ
+            0x69u32 => .Some(0x0129u32), // ĩ
+            0x6eu32 => .Some(0x00f1u32), // ñ
+            0x6fu32 => .Some(0x00f5u32), // õ
+            0x75u32 => .Some(0x0169u32), // ũ
+            0x76u32 => .Some(0x1e7du32), // ṽ
+            0x79u32 => .Some(0x1ef9u32), // ỹ
+            _ => .None,
+        }
+        // U+0304 COMBINING MACRON (\=)
+        0x0304u32 => match base {
+            0x41u32 => .Some(0x0100u32), // Ā
+            0x45u32 => .Some(0x0112u32), // Ē
+            0x47u32 => .Some(0x1e20u32), // Ḡ
+            0x49u32 => .Some(0x012au32), // Ī
+            0x4fu32 => .Some(0x014cu32), // Ō
+            0x55u32 => .Some(0x016au32), // Ū
+            0x59u32 => .Some(0x0232u32), // Ȳ
+            0x00c6u32 => .Some(0x01e2u32), // Ǣ
+            0x61u32 => .Some(0x0101u32), // ā
+            0x65u32 => .Some(0x0113u32), // ē
+            0x67u32 => .Some(0x1e21u32), // ḡ
+            0x69u32 => .Some(0x012bu32), // ī
+            0x6fu32 => .Some(0x014du32), // ō
+            0x75u32 => .Some(0x016bu32), // ū
+            0x79u32 => .Some(0x0233u32), // ȳ
+            0x00e6u32 => .Some(0x01e3u32), // ǣ
+            _ => .None,
+        }
+        // U+0306 COMBINING BREVE (\u)
+        0x0306u32 => match base {
+            0x41u32 => .Some(0x0102u32), // Ă
+            0x45u32 => .Some(0x0114u32), // Ĕ
+            0x47u32 => .Some(0x011eu32), // Ğ
+            0x49u32 => .Some(0x012cu32), // Ĭ
+            0x4fu32 => .Some(0x014eu32), // Ŏ
+            0x55u32 => .Some(0x016cu32), // Ŭ
+            0x61u32 => .Some(0x0103u32), // ă
+            0x65u32 => .Some(0x0115u32), // ĕ
+            0x67u32 => .Some(0x011fu32), // ğ
+            0x69u32 => .Some(0x012du32), // ĭ
+            0x6fu32 => .Some(0x014fu32), // ŏ
+            0x75u32 => .Some(0x016du32), // ŭ
+            _ => .None,
+        }
+        // U+0307 COMBINING DOT ABOVE (\.)
+        0x0307u32 => match base {
+            0x41u32 => .Some(0x0226u32), // Ȧ
+            0x42u32 => .Some(0x1e02u32), // Ḃ
+            0x43u32 => .Some(0x010au32), // Ċ
+            0x44u32 => .Some(0x1e0au32), // Ḋ
+            0x45u32 => .Some(0x0116u32), // Ė
+            0x46u32 => .Some(0x1e1eu32), // Ḟ
+            0x47u32 => .Some(0x0120u32), // Ġ
+            0x48u32 => .Some(0x1e22u32), // Ḣ
+            0x49u32 => .Some(0x0130u32), // İ
+            0x4du32 => .Some(0x1e40u32), // Ṁ
+            0x4eu32 => .Some(0x1e44u32), // Ṅ
+            0x4fu32 => .Some(0x022eu32), // Ȯ
+            0x50u32 => .Some(0x1e56u32), // Ṗ
+            0x52u32 => .Some(0x1e58u32), // Ṙ
+            0x53u32 => .Some(0x1e60u32), // Ṡ
+            0x54u32 => .Some(0x1e6au32), // Ṫ
+            0x57u32 => .Some(0x1e86u32), // Ẇ
+            0x58u32 => .Some(0x1e8au32), // Ẋ
+            0x59u32 => .Some(0x1e8eu32), // Ẏ
+            0x5au32 => .Some(0x017bu32), // Ż
+            0x61u32 => .Some(0x0227u32), // ȧ
+            0x62u32 => .Some(0x1e03u32), // ḃ
+            0x63u32 => .Some(0x010bu32), // ċ
+            0x64u32 => .Some(0x1e0bu32), // ḋ
+            0x65u32 => .Some(0x0117u32), // ė
+            0x66u32 => .Some(0x1e1fu32), // ḟ
+            0x67u32 => .Some(0x0121u32), // ġ
+            0x68u32 => .Some(0x1e23u32), // ḣ
+            0x6du32 => .Some(0x1e41u32), // ṁ
+            0x6eu32 => .Some(0x1e45u32), // ṅ
+            0x6fu32 => .Some(0x022fu32), // ȯ
+            0x70u32 => .Some(0x1e57u32), // ṗ
+            0x72u32 => .Some(0x1e59u32), // ṙ
+            0x73u32 => .Some(0x1e61u32), // ṡ
+            0x74u32 => .Some(0x1e6bu32), // ṫ
+            0x77u32 => .Some(0x1e87u32), // ẇ
+            0x78u32 => .Some(0x1e8bu32), // ẋ
+            0x79u32 => .Some(0x1e8fu32), // ẏ
+            0x7au32 => .Some(0x017cu32), // ż
+            _ => .None,
+        }
+        // U+0308 COMBINING DIAERESIS (\")
+        0x0308u32 => match base {
+            0x41u32 => .Some(0x00c4u32), // Ä
+            0x45u32 => .Some(0x00cbu32), // Ë
+            0x48u32 => .Some(0x1e26u32), // Ḧ
+            0x49u32 => .Some(0x00cfu32), // Ï
+            0x4fu32 => .Some(0x00d6u32), // Ö
+            0x55u32 => .Some(0x00dcu32), // Ü
+            0x57u32 => .Some(0x1e84u32), // Ẅ
+            0x58u32 => .Some(0x1e8cu32), // Ẍ
+            0x59u32 => .Some(0x0178u32), // Ÿ
+            0x61u32 => .Some(0x00e4u32), // ä
+            0x65u32 => .Some(0x00ebu32), // ë
+            0x68u32 => .Some(0x1e27u32), // ḧ
+            0x69u32 => .Some(0x00efu32), // ï
+            0x6fu32 => .Some(0x00f6u32), // ö
+            0x74u32 => .Some(0x1e97u32), // ẗ
+            0x75u32 => .Some(0x00fcu32), // ü
+            0x77u32 => .Some(0x1e85u32), // ẅ
+            0x78u32 => .Some(0x1e8du32), // ẍ
+            0x79u32 => .Some(0x00ffu32), // ÿ
+            _ => .None,
+        }
+        // U+030A COMBINING RING ABOVE (\r)
+        0x030au32 => match base {
+            0x41u32 => .Some(0x00c5u32), // Å
+            0x55u32 => .Some(0x016eu32), // Ů
+            0x61u32 => .Some(0x00e5u32), // å
+            0x75u32 => .Some(0x016fu32), // ů
+            0x77u32 => .Some(0x1e98u32), // ẘ
+            0x79u32 => .Some(0x1e99u32), // ẙ
+            _ => .None,
+        }
+        // U+030B COMBINING DOUBLE ACUTE ACCENT (\H)
+        0x030bu32 => match base {
+            0x4fu32 => .Some(0x0150u32), // Ő
+            0x55u32 => .Some(0x0170u32), // Ű
+            0x6fu32 => .Some(0x0151u32), // ő
+            0x75u32 => .Some(0x0171u32), // ű
+            _ => .None,
+        }
+        // U+030C COMBINING CARON (\v)
+        0x030cu32 => match base {
+            0x41u32 => .Some(0x01cdu32), // Ǎ
+            0x43u32 => .Some(0x010cu32), // Č
+            0x44u32 => .Some(0x010eu32), // Ď
+            0x45u32 => .Some(0x011au32), // Ě
+            0x47u32 => .Some(0x01e6u32), // Ǧ
+            0x48u32 => .Some(0x021eu32), // Ȟ
+            0x49u32 => .Some(0x01cfu32), // Ǐ
+            0x4bu32 => .Some(0x01e8u32), // Ǩ
+            0x4cu32 => .Some(0x013du32), // Ľ
+            0x4eu32 => .Some(0x0147u32), // Ň
+            0x4fu32 => .Some(0x01d1u32), // Ǒ
+            0x52u32 => .Some(0x0158u32), // Ř
+            0x53u32 => .Some(0x0160u32), // Š
+            0x54u32 => .Some(0x0164u32), // Ť
+            0x55u32 => .Some(0x01d3u32), // Ǔ
+            0x5au32 => .Some(0x017du32), // Ž
+            0x61u32 => .Some(0x01ceu32), // ǎ
+            0x63u32 => .Some(0x010du32), // č
+            0x64u32 => .Some(0x010fu32), // ď
+            0x65u32 => .Some(0x011bu32), // ě
+            0x67u32 => .Some(0x01e7u32), // ǧ
+            0x68u32 => .Some(0x021fu32), // ȟ
+            0x69u32 => .Some(0x01d0u32), // ǐ
+            0x6au32 => .Some(0x01f0u32), // ǰ
+            0x6bu32 => .Some(0x01e9u32), // ǩ
+            0x6cu32 => .Some(0x013eu32), // ľ
+            0x6eu32 => .Some(0x0148u32), // ň
+            0x6fu32 => .Some(0x01d2u32), // ǒ
+            0x72u32 => .Some(0x0159u32), // ř
+            0x73u32 => .Some(0x0161u32), // š
+            0x74u32 => .Some(0x0165u32), // ť
+            0x75u32 => .Some(0x01d4u32), // ǔ
+            0x7au32 => .Some(0x017eu32), // ž
+            _ => .None,
+        }
+        // U+0323 COMBINING DOT BELOW (\d)
+        0x0323u32 => match base {
+            0x41u32 => .Some(0x1ea0u32), // Ạ
+            0x42u32 => .Some(0x1e04u32), // Ḅ
+            0x44u32 => .Some(0x1e0cu32), // Ḍ
+            0x45u32 => .Some(0x1eb8u32), // Ẹ
+            0x48u32 => .Some(0x1e24u32), // Ḥ
+            0x49u32 => .Some(0x1ecau32), // Ị
+            0x4bu32 => .Some(0x1e32u32), // Ḳ
+            0x4cu32 => .Some(0x1e36u32), // Ḷ
+            0x4du32 => .Some(0x1e42u32), // Ṃ
+            0x4eu32 => .Some(0x1e46u32), // Ṇ
+            0x4fu32 => .Some(0x1eccu32), // Ọ
+            0x52u32 => .Some(0x1e5au32), // Ṛ
+            0x53u32 => .Some(0x1e62u32), // Ṣ
+            0x54u32 => .Some(0x1e6cu32), // Ṭ
+            0x55u32 => .Some(0x1ee4u32), // Ụ
+            0x56u32 => .Some(0x1e7eu32), // Ṿ
+            0x57u32 => .Some(0x1e88u32), // Ẉ
+            0x59u32 => .Some(0x1ef4u32), // Ỵ
+            0x5au32 => .Some(0x1e92u32), // Ẓ
+            0x61u32 => .Some(0x1ea1u32), // ạ
+            0x62u32 => .Some(0x1e05u32), // ḅ
+            0x64u32 => .Some(0x1e0du32), // ḍ
+            0x65u32 => .Some(0x1eb9u32), // ẹ
+            0x68u32 => .Some(0x1e25u32), // ḥ
+            0x69u32 => .Some(0x1ecbu32), // ị
+            0x6bu32 => .Some(0x1e33u32), // ḳ
+            0x6cu32 => .Some(0x1e37u32), // ḷ
+            0x6du32 => .Some(0x1e43u32), // ṃ
+            0x6eu32 => .Some(0x1e47u32), // ṇ
+            0x6fu32 => .Some(0x1ecdu32), // ọ
+            0x72u32 => .Some(0x1e5bu32), // ṛ
+            0x73u32 => .Some(0x1e63u32), // ṣ
+            0x74u32 => .Some(0x1e6du32), // ṭ
+            0x75u32 => .Some(0x1ee5u32), // ụ
+            0x76u32 => .Some(0x1e7fu32), // ṿ
+            0x77u32 => .Some(0x1e89u32), // ẉ
+            0x79u32 => .Some(0x1ef5u32), // ỵ
+            0x7au32 => .Some(0x1e93u32), // ẓ
+            _ => .None,
+        }
+        // U+0327 COMBINING CEDILLA (\c)
+        0x0327u32 => match base {
+            0x43u32 => .Some(0x00c7u32), // Ç
+            0x44u32 => .Some(0x1e10u32), // Ḑ
+            0x45u32 => .Some(0x0228u32), // Ȩ
+            0x47u32 => .Some(0x0122u32), // Ģ
+            0x48u32 => .Some(0x1e28u32), // Ḩ
+            0x4bu32 => .Some(0x0136u32), // Ķ
+            0x4cu32 => .Some(0x013bu32), // Ļ
+            0x4eu32 => .Some(0x0145u32), // Ņ
+            0x52u32 => .Some(0x0156u32), // Ŗ
+            0x53u32 => .Some(0x015eu32), // Ş
+            0x54u32 => .Some(0x0162u32), // Ţ
+            0x63u32 => .Some(0x00e7u32), // ç
+            0x64u32 => .Some(0x1e11u32), // ḑ
+            0x65u32 => .Some(0x0229u32), // ȩ
+            0x67u32 => .Some(0x0123u32), // ģ
+            0x68u32 => .Some(0x1e29u32), // ḩ
+            0x6bu32 => .Some(0x0137u32), // ķ
+            0x6cu32 => .Some(0x013cu32), // ļ
+            0x6eu32 => .Some(0x0146u32), // ņ
+            0x72u32 => .Some(0x0157u32), // ŗ
+            0x73u32 => .Some(0x015fu32), // ş
+            0x74u32 => .Some(0x0163u32), // ţ
+            _ => .None,
+        }
+        // U+0328 COMBINING OGONEK (\k)
+        0x0328u32 => match base {
+            0x41u32 => .Some(0x0104u32), // Ą
+            0x45u32 => .Some(0x0118u32), // Ę
+            0x49u32 => .Some(0x012eu32), // Į
+            0x4fu32 => .Some(0x01eau32), // Ǫ
+            0x55u32 => .Some(0x0172u32), // Ų
+            0x61u32 => .Some(0x0105u32), // ą
+            0x65u32 => .Some(0x0119u32), // ę
+            0x69u32 => .Some(0x012fu32), // į
+            0x6fu32 => .Some(0x01ebu32), // ǫ
+            0x75u32 => .Some(0x0173u32), // ų
+            _ => .None,
+        }
+        // U+0338 COMBINING LONG SOLIDUS OVERLAY (\o{...})
+        0x0338u32 => match base {
+            0x4fu32 => .Some(0x00d8u32), // Ø
+            0x6fu32 => .Some(0x00f8u32), // ø
+            0x3du32 => .Some(0x2260u32), // ≠
+            0x3cu32 => .Some(0x226eu32), // ≮
+            0x3eu32 => .Some(0x226fu32), // ≯
+            _ => .None,
+        }
+        _ => .None,
+    }
+}
+
+/// Applies combining diacritic `combine` to the last scalar of `arg`, handling dotless `ı`/`ȷ`.
+priv fn apply_diacritic(arg: Option<str>, combine: u32) -> str {
+    match arg {
+        .None => std.text.from_scalar(combine),
+        .Some(v) => {
+            if v.len() == 0u64 {
+                if combine == 0x0302u32 {
+                    "^"
+                } else if combine == 0x0303u32 {
+                    "~"
+                } else {
+                    std.text.from_scalar(combine)
+                }
+            } else {
+                let last_at: u64 = v.floor_char_boundary(v.len() - 1u64)
+                let d: std.text.Decoded = std.text.decode_char(v, last_at)
+                let raw_last: u32 = d.c
+                // Legacy TeX uses dotless i (\i -> ı) and dotless j (\j -> ȷ) under accents.
+                let base: u32 = if raw_last == 0x0131u32 {
+                    0x69u32
+                } else if raw_last == 0x0237u32 {
+                    0x6au32
+                } else {
+                    raw_last
+                }
+                let out: str = v[0u64..last_at].clone()
+                match compose_diacritic(base, combine) {
+                    .Some(precomp) => {
+                        out.push_scalar(precomp)
+                    }
+                    .None => {
+                        out.push_scalar(base)
+                        out.push_scalar(combine)
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Evaluates a LaTeX command and its optional argument into Unicode text.
+pub fn execute_latex_command(cmd: str, arg: Option<str>) -> str {
+    match cmd {
+        // Brand / TeX logos
+        "LaTeX" => "LaTeX",
+        "TeX" => "TeX",
+        "BibTeX" => "BibTeX",
+        "BibLaTeX" => "BibLaTeX",
+
+        // Typographic punctuation & symbols
+        "textendash" => "–",
+        "textemdash" => "—",
+        "textquotesingle" => "'",
+        "textquotedblleft" => "“",
+        "textquotedblright" => "”",
+        "textquoteleft" => "‘",
+        "textquoteright" => "’",
+        "textquotestraightdblbase" | "quotedblbase" => "„",
+        "textquotestraightbase" | "quotesinglbase" => "‚",
+        "textquotedbl" => "\"",
+        "textasciicircum" => "^",
+        "textasciigrave" => "`",
+        "textasciitilde" => "~",
+        "textasteriskcentered" => "⁎",
+        "textbackslash" => "\\",
+        "textbar" => "|",
+        "textbraceleft" => "{",
+        "textbraceright" => "}",
+        "textbullet" => "•",
+        "textdagger" | "dag" => "†",
+        "textdaggerdbl" | "ddag" => "‡",
+        "textdollar" => "$",
+        "textless" => "<",
+        "textgreater" => ">",
+        "textexclamdown" => "¡",
+        "textquestiondown" => "¿",
+        "textordfeminine" => "ª",
+        "textordmasculine" => "º",
+        "textperiodcentered" => "·",
+        "textregistered" => "®",
+        "texttrademark" => "™",
+        "textsection" | "S" => "§",
+        "textunderscore" => "_",
+        "textvisiblespace" => "␣",
+        "guillemotleft" => "«",
+        "guillemotright" => "»",
+        "guilsinglleft" => "‹",
+        "guilsinglright" => "›",
+        "P" | "textparagraph" => "¶",
+        "dots" | "ldots" | "textellipsis" => "…",
+        "pounds" | "textsterling" => "£",
+        "texteuro" | "euro" => "€",
+        "textdegree" => "°",
+        "textmu" => "µ",
+        "texttimes" => "×",
+        "textdiv" => "÷",
+        "textpm" => "±",
+        "textminus" => "−",
+        "textcelsius" => "℃",
+        "textcent" => "¢",
+        "textyen" => "¥",
+        "copyright" => match arg {
+            .Some(a) => "©${a}",
+            .None => "©",
+        },
+
+        // Special Latin letters & ligatures
+        "aa" => "å",
+        "AA" => "Å",
+        "ae" => "æ",
+        "AE" => "Æ",
+        "dh" => "ð",
+        "DH" => "Ð",
+        "dj" => "đ",
+        "DJ" => "Đ",
+        "ng" => "ŋ",
+        "NG" => "Ŋ",
+        "l" => "ł",
+        "L" => "Ł",
+        "i" => "ı",
+        "j" => "ȷ",
+        "ij" => "ĳ",
+        "IJ" => "Ĳ",
+        "oe" => "œ",
+        "OE" => "Œ",
+        "O" => "Ø",
+        "ss" => "ß",
+        "SS" => "ẞ",
+        "th" => "þ",
+        "TH" => "Þ",
+        "o" => match arg {
+            .None => "ø",
+            .Some(a) => if a.len() == 0u64 { "ø" } else { apply_diacritic(arg, 0x0338u32) },
+        },
+
+        // Diacritics
+        "`" => apply_diacritic(arg, 0x0300u32),
+        "'" | "´" => apply_diacritic(arg, 0x0301u32),
+        "^" => apply_diacritic(arg, 0x0302u32),
+        "~" => apply_diacritic(arg, 0x0303u32),
+        "=" => apply_diacritic(arg, 0x0304u32),
+        "u" => apply_diacritic(arg, 0x0306u32),
+        "." => apply_diacritic(arg, 0x0307u32),
+        "\"" => apply_diacritic(arg, 0x0308u32),
+        "r" => apply_diacritic(arg, 0x030au32),
+        "H" => apply_diacritic(arg, 0x030bu32),
+        "v" => apply_diacritic(arg, 0x030cu32),
+        "d" => apply_diacritic(arg, 0x0323u32),
+        "c" => apply_diacritic(arg, 0x0327u32),
+        "k" => apply_diacritic(arg, 0x0328u32),
+        "b" => apply_diacritic(arg, 0x0332u32),
+        "t" => apply_diacritic(arg, 0x0361u32),
+
+        // Soft hyphen & spacing
+        "-" => "",
+        "," | ";" | "enspace" | "quad" => " ",
+
+        // Formatting commands: unwrap evaluated argument
+        "emph"
+        | "textbf"
+        | "textit"
+        | "textsl"
+        | "textsc"
+        | "texttt"
+        | "textrm"
+        | "textsf"
+        | "textup"
+        | "textmd"
+        | "textnormal"
+        | "underline"
+        | "mbox"
+        | "mkbibemph"
+        | "mkbibitalic"
+        | "mkbibbold" => match arg {
+            .Some(a) => a.clone(),
+            .None => "",
+        },
+        "mkbibquote" | "enquote" => match arg {
+            .Some(a) => "“${a}”",
+            .None => "",
+        },
+
+        // Unknown command: preserve verbatim
+        _ => match arg {
+            .Some(a) => "\\${cmd}{${a}}",
+            .None => "\\${cmd} ",
+        },
+    }
+}
+
+/// Encodes a single Unicode scalar `cp` into a classic ASCII BibTeX/LaTeX escape sequence,
+/// or `.None` if `cp` is plain printable ASCII or has no dedicated TeX macro.
+priv fn encode_non_ascii_latex(cp: u32) -> Option<str> {
+    match cp {
+        // Punctuation & spaces
+        0x00a0u32 => .Some("~"),
+        0x00a1u32 => .Some("\\textexclamdown{}"),
+        0x00a3u32 => .Some("\\pounds{}"),
+        0x00a7u32 => .Some("\\S{}"),
+        0x00a9u32 => .Some("\\copyright{}"),
+        0x00abu32 => .Some("\\guillemotleft{}"),
+        0x00aeu32 => .Some("\\textregistered{}"),
+        0x00b0u32 => .Some("\\textdegree{}"),
+        0x00b6u32 => .Some("\\P{}"),
+        0x00bbu32 => .Some("\\guillemotright{}"),
+        0x00bfu32 => .Some("\\textquestiondown{}"),
+        0x2013u32 => .Some("--"),
+        0x2014u32 => .Some("---"),
+        0x2018u32 => .Some("`"),
+        0x2019u32 => .Some("'"),
+        0x201cu32 => .Some("``"),
+        0x201du32 => .Some("''"),
+        0x2020u32 => .Some("\\dag{}"),
+        0x2021u32 => .Some("\\ddag{}"),
+        0x2022u32 => .Some("\\textbullet{}"),
+        0x2026u32 => .Some("\\ldots{}"),
+        0x20acu32 => .Some("\\texteuro{}"),
+        0x2122u32 => .Some("\\texttrademark{}"),
+
+        // Latin-1 uppercase
+        0x00c0u32 => .Some("\\`{A}"),
+        0x00c1u32 => .Some("\\'{A}"),
+        0x00c2u32 => .Some("\\^{A}"),
+        0x00c3u32 => .Some("\\~{A}"),
+        0x00c4u32 => .Some("\\\"{A}"),
+        0x00c5u32 => .Some("\\AA{}"),
+        0x00c6u32 => .Some("\\AE{}"),
+        0x00c7u32 => .Some("\\c{C}"),
+        0x00c8u32 => .Some("\\`{E}"),
+        0x00c9u32 => .Some("\\'{E}"),
+        0x00cau32 => .Some("\\^{E}"),
+        0x00cbu32 => .Some("\\\"{E}"),
+        0x00ccu32 => .Some("\\`{I}"),
+        0x00cdu32 => .Some("\\'{I}"),
+        0x00ceu32 => .Some("\\^{I}"),
+        0x00cfu32 => .Some("\\\"{I}"),
+        0x00d0u32 => .Some("\\DH{}"),
+        0x00d1u32 => .Some("\\~{N}"),
+        0x00d2u32 => .Some("\\`{O}"),
+        0x00d3u32 => .Some("\\'{O}"),
+        0x00d4u32 => .Some("\\^{O}"),
+        0x00d5u32 => .Some("\\~{O}"),
+        0x00d6u32 => .Some("\\\"{O}"),
+        0x00d8u32 => .Some("\\O{}"),
+        0x00d9u32 => .Some("\\`{U}"),
+        0x00dau32 => .Some("\\'{U}"),
+        0x00dbu32 => .Some("\\^{U}"),
+        0x00dcu32 => .Some("\\\"{U}"),
+        0x00ddu32 => .Some("\\'{Y}"),
+        0x00deu32 => .Some("\\TH{}"),
+        0x00dfu32 => .Some("\\ss{}"),
+
+        // Latin-1 lowercase
+        0x00e0u32 => .Some("\\`{a}"),
+        0x00e1u32 => .Some("\\'{a}"),
+        0x00e2u32 => .Some("\\^{a}"),
+        0x00e3u32 => .Some("\\~{a}"),
+        0x00e4u32 => .Some("\\\"{a}"),
+        0x00e5u32 => .Some("\\aa{}"),
+        0x00e6u32 => .Some("\\ae{}"),
+        0x00e7u32 => .Some("\\c{c}"),
+        0x00e8u32 => .Some("\\`{e}"),
+        0x00e9u32 => .Some("\\'{e}"),
+        0x00eau32 => .Some("\\^{e}"),
+        0x00ebu32 => .Some("\\\"{e}"),
+        0x00ecu32 => .Some("\\`{\\i}"),
+        0x00edu32 => .Some("\\'{\\i}"),
+        0x00eeu32 => .Some("\\^{\\i}"),
+        0x00efu32 => .Some("\\\"{\\i}"),
+        0x00f0u32 => .Some("\\dh{}"),
+        0x00f1u32 => .Some("\\~{n}"),
+        0x00f2u32 => .Some("\\`{o}"),
+        0x00f3u32 => .Some("\\'{o}"),
+        0x00f4u32 => .Some("\\^{o}"),
+        0x00f5u32 => .Some("\\~{o}"),
+        0x00f6u32 => .Some("\\\"{o}"),
+        0x00f8u32 => .Some("\\o{}"),
+        0x00f9u32 => .Some("\\`{u}"),
+        0x00fau32 => .Some("\\'{u}"),
+        0x00fbu32 => .Some("\\^{u}"),
+        0x00fcu32 => .Some("\\\"{u}"),
+        0x00fdu32 => .Some("\\'{y}"),
+        0x00feu32 => .Some("\\th{}"),
+        0x00ffu32 => .Some("\\\"{y}"),
+
+        // Latin Extended-A (Central/Eastern European, Turkish, Baltic, Nordic)
+        0x0100u32 => .Some("\\={A}"),
+        0x0101u32 => .Some("\\={a}"),
+        0x0102u32 => .Some("\\u{A}"),
+        0x0103u32 => .Some("\\u{a}"),
+        0x0104u32 => .Some("\\k{A}"),
+        0x0105u32 => .Some("\\k{a}"),
+        0x0106u32 => .Some("\\'{C}"),
+        0x0107u32 => .Some("\\'{c}"),
+        0x010cu32 => .Some("\\v{C}"),
+        0x010du32 => .Some("\\v{c}"),
+        0x010eu32 => .Some("\\v{D}"),
+        0x010fu32 => .Some("\\v{d}"),
+        0x0110u32 => .Some("\\DJ{}"),
+        0x0111u32 => .Some("\\dj{}"),
+        0x0112u32 => .Some("\\={E}"),
+        0x0113u32 => .Some("\\={e}"),
+        0x0116u32 => .Some("\\.{E}"),
+        0x0117u32 => .Some("\\.{e}"),
+        0x0118u32 => .Some("\\k{E}"),
+        0x0119u32 => .Some("\\k{e}"),
+        0x011au32 => .Some("\\v{E}"),
+        0x011bu32 => .Some("\\v{e}"),
+        0x011eu32 => .Some("\\u{G}"),
+        0x011fu32 => .Some("\\u{g}"),
+        0x012au32 => .Some("\\={I}"),
+        0x012bu32 => .Some("\\={\\i}"),
+        0x0130u32 => .Some("\\.{I}"),
+        0x0131u32 => .Some("\\i{}"),
+        0x0141u32 => .Some("\\L{}"),
+        0x0142u32 => .Some("\\l{}"),
+        0x0143u32 => .Some("\\'{N}"),
+        0x0144u32 => .Some("\\'{n}"),
+        0x0147u32 => .Some("\\v{N}"),
+        0x0148u32 => .Some("\\v{n}"),
+        0x014cu32 => .Some("\\={O}"),
+        0x014du32 => .Some("\\={o}"),
+        0x0150u32 => .Some("\\H{O}"),
+        0x0151u32 => .Some("\\H{o}"),
+        0x0152u32 => .Some("\\OE{}"),
+        0x0153u32 => .Some("\\oe{}"),
+        0x0154u32 => .Some("\\'{R}"),
+        0x0155u32 => .Some("\\'{r}"),
+        0x0158u32 => .Some("\\v{R}"),
+        0x0159u32 => .Some("\\v{r}"),
+        0x015au32 => .Some("\\'{S}"),
+        0x015bu32 => .Some("\\'{s}"),
+        0x015eu32 => .Some("\\c{S}"),
+        0x015fu32 => .Some("\\c{s}"),
+        0x0160u32 => .Some("\\v{S}"),
+        0x0161u32 => .Some("\\v{s}"),
+        0x0162u32 => .Some("\\c{T}"),
+        0x0163u32 => .Some("\\c{t}"),
+        0x0164u32 => .Some("\\v{T}"),
+        0x0165u32 => .Some("\\v{t}"),
+        0x016au32 => .Some("\\={U}"),
+        0x016bu32 => .Some("\\={u}"),
+        0x016eu32 => .Some("\\r{U}"),
+        0x016fu32 => .Some("\\r{u}"),
+        0x0170u32 => .Some("\\H{U}"),
+        0x0171u32 => .Some("\\H{u}"),
+        0x0178u32 => .Some("\\\"{Y}"),
+        0x0179u32 => .Some("\\'{Z}"),
+        0x017au32 => .Some("\\'{z}"),
+        0x017bu32 => .Some("\\.{Z}"),
+        0x017cu32 => .Some("\\.{z}"),
+        0x017du32 => .Some("\\v{Z}"),
+        0x017eu32 => .Some("\\v{z}"),
+        0x1e9eu32 => .Some("\\SS{}"),
+        _ => .None,
+    }
+}
+
+/// Encodes plain Unicode text into BibTeX-safe ASCII with LaTeX escapes for reserved characters,
+/// diacritics, ligatures, and typographic punctuation.
+pub fn encode_latex_text(s: str) -> str {
+    encode_latex_text_opt(s, false)
+}
+
+/// Encodes text for BibTeX output; when `is_verbatim` is true, only `{`, `}`, and `\` are escaped
+/// and Unicode characters/URL punctuation remain untouched.
+pub fn encode_latex_text_opt(s: str, is_verbatim: bool) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if is_verbatim {
+            if is_escapable(cp, true, false) {
+                out.push_byte('\\')
+            }
+            std.text.push_char(mut out, d.c)
+        } else if cp < 0x80u32 {
+            if cp == 0x7eu32 {
+                out.push("\\textasciitilde{}")
+            } else if cp == 0x5eu32 {
+                out.push("\\textasciicircum{}")
+            } else if cp == 0x5cu32 {
+                out.push("\\textbackslash{}")
+            } else if is_escapable(cp, false, false) {
+                out.push_byte('\\')
+                out.push_byte(cp.to_u8())
+            } else {
+                out.push_byte(cp.to_u8())
+            }
+        } else {
+            match encode_non_ascii_latex(cp) {
+                .Some(esc) => out.push(esc),
+                .None => std.text.push_char(mut out, d.c),
+            }
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Escapes only TeX reserved characters for UTF-8 BibLaTeX serialization (keeps Unicode intact).
+pub fn escape_biblatex_text(s: str, is_verbatim: bool) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if is_escapable(cp, is_verbatim, false) {
+            out.push_byte('\\')
+        }
+        std.text.push_char(mut out, d.c)
+        i += d.len
+    }
+    out
+}

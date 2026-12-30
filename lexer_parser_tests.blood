@@ -1,0 +1,326 @@
+/// Lexer, raw syntax, comments, delimiters, macros, preamble, and error diagnostic tests.
+namespace biblatex
+
+test "lex entry keys with punctuation and empty key" {
+    let src: str = "@article{!\"#$%&'()*+-./123:;<=>?@ABC[\\]^_`abc{|~,}"
+    let raw: RawBibliography = parse_raw(src)?
+    assert raw.entries.len() == 1u64
+    assert raw.entries[0u64].key == "!\"#$%&'()*+-./123:;<=>?@ABC[\\]^_`abc{|~"
+
+    let empty_src: str = "@article{,}"
+    let raw2: RawBibliography = parse_raw(empty_src)?
+    assert raw2.entries.len() == 1u64
+    assert raw2.entries[0u64].key == ""
+}
+
+test "parenthesis delimited entries and special directives" {
+    let src: str = """
+@string(JRN = "Journal of Blood")
+@preamble("Custom " # "Preamble")
+@comment(ignored entry with { unclosed brace)
+@article(knuth84,
+  author = "Donald E. Knuth",
+  title = {Literate {Programming}},
+  journal = jrn,
+  year = 1984,
+  month = may,
+)
+"""
+    let bib: Bibliography = Bibliography.parse(src)?
+    assert bib.len() == 1u64
+    assert bib.preamble.len() == 1u64
+    assert bib.preamble[0u64] == "Custom Preamble"
+    assert bib.strings.len() == 1u64
+    assert bib.strings[0u64].0 == "JRN"
+    assert bib.strings[0u64].1 == "Journal of Blood"
+
+    let e: view Entry = bib.get("knuth84") ?? Entry.new("", .Misc)
+    assert e.key == "knuth84"
+    assert e.entry_type == .Article
+    assert e.get_text("journal") == .Some("Journal of Blood")
+    assert e.get_text("title") == .Some("Literate Programming")
+    assert e.get_sentence("title") == .Some("Literate Programming")
+    let d: Permissive<Date> = e.date()?
+    assert d == .Typed(Date {
+        value: .At(Datetime { year: 1984i32, month: .Some(5u8), day: .None, time: .None }),
+        uncertain: false,
+        approximate: false,
+    })
+}
+
+test "string macros, hash concatenation, case-insensitivity, and built-in months" {
+    let src: str = """
+@string{ACM = "Association for Computing Machinery"}
+@string{SIG = "SIGPLAN"}
+@string{CONF = ACM # " " # sig # " Symposium"}
+@inproceedings{smith2026,
+  author = {Alice Smith},
+  title = {Fast } # {{BibTeX}} # { Parsing},
+  booktitle = conf,
+  month = dec # "~12",
+  year = 2026,
+  volume = 42,
+}
+"""
+    let bib: Bibliography = Bibliography.parse(src)?
+    let e: view Entry = bib.get("smith2026") ?? Entry.new("", .Misc)
+    assert e.get_text("booktitle") == .Some("Association for Computing Machinery SIGPLAN Symposium")
+    assert e.get_text("title") == .Some("Fast BibTeX Parsing")
+    assert e.get_sentence("title") == .Some("Fast BibTeX parsing")
+    let d: Permissive<Date> = e.date()?
+    assert d == .Typed(Date {
+        value: .At(Datetime { year: 2026i32, month: .Some(12u8), day: .Some(12u8), time: .None }),
+        uncertain: false,
+        approximate: false,
+    })
+}
+
+test "quoted values allow double quotes inside nested braces" {
+    let src: str = r#"
+@article{qtest,
+  author = "M{\"u}ller, Hans",
+  title = "The {"Quoted"} {DNA} Sequence",
+  note = "M\"uller and {braced "quote"} and \textquotedbl{}ok\textquotedbl{}",
+  year = 2025,
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    let e: view Entry = bib.get("qtest") ?? Entry.new("", .Misc)
+    let authors: PersonList = e.author()?
+    assert authors.len() == 1u64
+    assert authors.people[0u64].name == "Müller"
+    assert authors.people[0u64].given_name == "Hans"
+    assert e.get_text("title") == .Some("The \"Quoted\" DNA Sequence")
+    assert e.get_sentence("title") == .Some("The \"Quoted\" DNA sequence")
+    assert e.get_text("note") == .Some("Müller and braced \"quote\" and \"ok\"")
+}
+
+test "upstream comments.bib fixture with free text, @comment, and inline comments" {
+    let src: str = r#"
+@comment{thisdoesntmatter,
+  does={not matter},
+}
+
+@Comment{thisisalsoignored,
+  ignored={},
+  does={
+}
+
+ignored{ignored,
+  this={is ignored},
+}
+invalid{}
+
+hello world!
+
+% Comments before the entry works
+@book{mcelreath2007mathematical,
+  title={Mathematical models of social evolution: A guide for the perplexed},
+  author={McElreath, Richard and Boyd, Robert},
+  year={2007},
+  publisher={University of Chicago Press},
+  address={Chicago},
+  unknowneditorzzz={this is a comment},
+}
+
+@article{fischer2022equivalence,
+  title={Why equivalence and invariance are both different and essential},
+  author={Fischer, Ronald and Karl, Johannes and Luczak-Roesch, Markus},
+  year={2022},  % An inline comment should also work
+  publisher={PsyArXiv},
+  % A comment on a new line of the entry
+  url={https://files.osf.io/v1/resources/fst9k/providers/osfstorage/6312eb42e7f1b7082aaae63c}
+}
+
+% @manual{rlang,
+%   title={R: A Language and Environment for Statistical Computing},
+%   year={2024},
+% }
+
+@article{roes2003belief,  % A comment after the entry key
+  title={Belief in moralizing gods},
+  author={Roes, Frans L and Raymond, Michel},
+  journal={Evolution and human behavior},
+  volume={24},
+  number={2},
+  pages={126--135},
+  year={2003},
+  publisher={Elsevier},
+  doi={10.1016/S1090-5138(02)00134-4}
+}  % A comment after the entry
+
+@article{wong2016null,
+  title={Null hypothesis testing ({I})-5\% significance level},
+  author={Wong, Kai-Choi},
+  journal={East Asian Archives of Psychiatry},
+  volume={26},
+  number={3},
+  pages={112--113},
+  year={2016},
+  publisher={Hong Kong College of Psychiatrists}  % A comment at the end of the entry
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    let ks: Vec<str> = bib.keys()
+    assert ks.len() == 4u64
+    assert ks[0u64] == "mcelreath2007mathematical"
+    assert ks[1u64] == "fischer2022equivalence"
+    assert ks[2u64] == "roes2003belief"
+    assert ks[3u64] == "wong2016null"
+
+    let wong: view Entry = bib.get("wong2016null") ?? Entry.new("", .Misc)
+    assert wong.get_text("title") == .Some("Null hypothesis testing (I)-5% significance level")
+}
+
+test "upstream case.bib fixture: case-insensitive types and fields" {
+    let src: str = """
+@mAnual{biblatex2023,
+  AUTHOR={Kime, Phillip and Wemheuer, Moritz and Lehman, Phillip},
+  tItle={The biblatex Package},
+  dAte={2023-05-03},
+  sUbtitle={Programmable Bibliographies and Citations},
+  versiOn={3.19},
+  url={https://mirrors.rit.edu/CTAN/macros/latex/contrib/biblatex/doc/biblatex.pdf}
+}
+"""
+    let bib: Bibliography = Bibliography.parse(src)?
+    let e: view Entry = bib.get("biblatex2023") ?? Entry.new("", .Misc)
+    assert e.entry_type == .Manual
+    let authors: PersonList = e.author()?
+    assert authors.len() == 3u64
+    assert authors.people[0u64].name == "Kime"
+    assert e.get_text("TITLE") == .Some("The biblatex Package")
+    assert e.get_text("subtitle") == .Some("Programmable Bibliographies and Citations")
+    assert e.get_text("version") == .Some("3.19")
+}
+
+test "whitespace collapsing and verbatim fields (url, doi, file)" {
+    let src: str = r#"
+@article{aksin,
+  title = {Effect of immobilization on catalytic characteristics of
+           saturated {Pd-N}-heterocyclic carbenes in {Mizoroki-Heck}
+           reactions},
+  url = {https://deploy-preview-601--site.netlify.app/x--y.html},
+  doi = {10.1007/s41463-018-0036-z},
+  file = {C\:\\Users\\mhaug\\Zotero\\storage\\doc.pdf},
+}
+@online{weirdUrl2023,
+  url = {example.com?A=$B\%\\\{\}},
+  doi = {example.com?A=$B\%\\\{\}},
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    let aksin: view Entry = bib.get("aksin") ?? Entry.new("", .Misc)
+    assert aksin.get_text("title") == .Some("Effect of immobilization on catalytic characteristics of saturated Pd-N-heterocyclic carbenes in Mizoroki-Heck reactions")
+    assert aksin.get_text("url") == .Some("https://deploy-preview-601--site.netlify.app/x--y.html")
+    assert aksin.get_text("file") == .Some("C:\\Users\\mhaug\\Zotero\\storage\\doc.pdf")
+
+    let weird: view Entry = bib.get("weirdUrl2023") ?? Entry.new("", .Misc)
+    assert weird.get_text("url") == .Some(r#"example.com?A=$B\%\{}"#)
+    assert weird.get_text("doi") == .Some(r#"example.com?A=$B\%\{}"#)
+}
+
+test "utf8 BOM and parse_bytes validation" {
+    let bytes: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+    let body: [u8] = "@misc{bom1, title = {Hello}}"
+    for b in body { bytes.push(b) }
+    let bib: Bibliography = Bibliography.parse_bytes(bytes.view_of())?
+    assert bib.len() == 1u64
+    assert bib.get("bom1").is_some()
+
+    // Invalid UTF-8 rejected cleanly
+    let bad_bytes: [u8; 4] = [0x40u8, 0xffu8, 0xfeu8, 0x7du8]
+    let err_kind: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse_bytes(bad_bytes)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_kind == .Some(.InvalidUtf8)
+}
+
+test "syntax errors report accurate line, col, byte_offset, and kind" {
+    // Missing equals (ported from incorrect_syntax.bib)
+    let bad_eq: str = "@article{k1,\n  title = {Ok}\n}\n@inproceedings{k2,\n  author 💯 {Name}\n}"
+    let err_eq: Option<ParseError> = try {
+        let _ = Bibliography.parse(bad_eq)?
+        .None
+    } catch {
+        ParseError { line, col, byte_offset, span, kind } => {
+            .Some(ParseError { line, col, byte_offset, span, kind })
+        }
+    }
+    if err_eq is .Some(pe) {
+        assert pe.kind == .Expected(.Equals)
+        assert pe.line == 5u64
+        assert pe.col == 10u64
+    } else {
+        assert false
+    }
+
+    // Duplicate citation key
+    let dup: str = "@article{same, title={A}}\n@book{same, title={B}}"
+    let err_dup: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(dup)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_dup == .Some(.DuplicateKey("same"))
+
+    // Unknown abbreviation
+    let unk: str = "@article{k, month = nosuchmacro}"
+    let err_unk: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(unk)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_unk == .Some(.UnknownAbbreviation("nosuchmacro"))
+
+    // Circular @string macro definition
+    let cyc: str = "@string{a = b}\n@string{b = a}\n@misc{k, title = a}"
+    let err_cyc: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(cyc)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_cyc == .Some(.CircularReference("a"))
+
+    // Double decimal point in bare number
+    let bad_num: str = "@misc{k, volume = 1.2.3}"
+    let err_num: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(bad_num)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_num == .Some(.Unexpected(.DecimalPoint))
+
+    // Unclosed brace -> UnexpectedEof
+    let eof: str = "@misc{k, title = {unclosed"
+    let err_eof: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(eof)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_eof == .Some(.UnexpectedEof)
+}
+
+test "max_depth guard rejects pathological brace nesting" {
+    let deep: str = "@misc{deep, title = "
+    for _ in 0u64..140u64 { deep.push_byte('{') }
+    deep.push("x")
+    for _ in 0u64..140u64 { deep.push_byte('}') }
+    deep.push_byte('}')
+
+    let err_kind: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(deep)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err_kind == .Some(.MaxDepthExceeded)
+}

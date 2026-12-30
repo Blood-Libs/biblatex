@@ -1,0 +1,498 @@
+/// Byte-oriented BibTeX / BibLaTeX lexer and raw AST parser over `[u8]`.
+namespace biblatex
+
+/// Default maximum brace nesting depth allowed during lexing and content parsing.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// A single literal or abbreviation segment of a raw field value (between `#` operators).
+@derive(Eq, Show)
+pub enum RawChunk {
+    /// Literal text from `{...}`, `"..."`, or a bare numeric literal.
+    Normal(str),
+    /// Bare macro / abbreviation identifier (e.g. `jan`, `IEEE`, `@string` name).
+    Abbreviation(str),
+}
+
+/// A `RawChunk` paired with its byte `Span` in the source input.
+@derive(Eq, Show)
+pub struct SpannedRawChunk {
+    pub v: RawChunk,
+    pub span: Span,
+}
+
+/// Raw concatenated field value (`elem # elem # ...`) with its overall source span.
+@derive(Eq, Show)
+pub struct RawField {
+    pub chunks: Vec<SpannedRawChunk>,
+    pub span: Span,
+}
+
+/// A raw key-value pair inside an entry or `@string` block.
+@derive(Eq, Show)
+pub struct RawPair {
+    pub key: str,
+    pub key_span: Span,
+    pub value: RawField,
+}
+
+/// A raw bibliography entry prior to macro expansion and LaTeX decoding.
+@derive(Eq, Show)
+pub struct RawEntry {
+    pub key: str,
+    pub key_span: Span,
+    pub kind: str,
+    pub kind_span: Span,
+    pub fields: Vec<RawPair>,
+    pub span: Span,
+}
+
+/// Low-level representation of a parsed `.bib` file before macro expansion.
+@derive(Eq, Show)
+pub struct RawBibliography {
+    pub preamble: Vec<RawField>,
+    pub entries: Vec<RawEntry>,
+    pub abbreviations: Vec<RawPair>,
+}
+
+/// Whether `b` is an ASCII control byte (`0x00..=0x1F` or `0x7F`).
+@inline
+priv fn is_ascii_control(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+/// Whether `b` is allowed inside an entry citation key for a given entry closing delimiter (`}` or `)`).
+@inline
+pub fn is_key_byte(b: u8, close_delim: u8) -> bool {
+    b != ',' && b != close_delim && !is_ascii_control(b) && !std.text.is_ascii_space(b)
+}
+
+/// Whether `b` can continue a BibTeX identifier (entry type, field name, macro name).
+@inline
+pub fn is_id_continue_byte(b: u8) -> bool {
+    if b < 0x80u8 {
+        if is_ascii_control(b) || std.text.is_ascii_space(b) {
+            return false
+        }
+        b != '@'
+            && b != '{'
+            && b != '}'
+            && b != '"'
+            && b != '#'
+            && b != '\''
+            && b != '('
+            && b != ')'
+            && b != ','
+            && b != '='
+            && b != '%'
+            && b != '\\'
+            && b != '~'
+    } else {
+        true
+    }
+}
+
+/// Whether `b` can start a BibTeX identifier.
+@inline
+pub fn is_id_start_byte(b: u8) -> bool {
+    b != ':' && b != '<' && b != '-' && b != '>' && is_id_continue_byte(b)
+}
+
+/// Mutable cursor over a valid UTF-8 byte buffer for raw BibTeX lexing.
+@derive(Copy)
+priv struct Lexer {
+    priv pos: u64,
+    priv max_depth: u64,
+}
+
+/// Advances past ASCII whitespace bytes.
+@inline
+priv fn skip_ws(src: [u8], mut lex: Lexer) {
+    let n: u64 = src.len()
+    while lex.pos < n && std.text.is_ascii_space(src[lex.pos]) {
+        lex.pos += 1u64
+    }
+}
+
+/// Skips a `% ...` comment to the next `\n` (without consuming `\n`) if positioned at `%`.
+@inline
+priv fn skip_comment(src: [u8], mut lex: Lexer) {
+    let n: u64 = src.len()
+    if lex.pos < n && src[lex.pos] == '%' {
+        while lex.pos < n && src[lex.pos] != '\n' {
+            lex.pos += 1u64
+        }
+    }
+}
+
+/// Skips any alternating runs of whitespace and `% ...` comments.
+@inline
+priv fn skip_ws_and_comments(src: [u8], mut lex: Lexer) {
+    let n: u64 = src.len()
+    while lex.pos < n {
+        if std.text.is_ascii_space(src[lex.pos]) {
+            lex.pos += 1u64
+        } else if src[lex.pos] == '%' {
+            while lex.pos < n && src[lex.pos] != '\n' {
+                lex.pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Advances past one UTF-8 scalar starting at `lex.pos`.
+@inline
+priv fn advance_scalar(src: [u8], mut lex: Lexer) {
+    let n: u64 = src.len()
+    if lex.pos < n {
+        let step: u64 = std.text.scalar_len(src[lex.pos])
+        let next: u64 = lex.pos + step
+        lex.pos = if next <= n { next } else { n }
+    }
+}
+
+/// Parses a BibTeX identifier starting at `lex.pos`.
+priv fn lex_ident(src_str: str, src: [u8], mut lex: Lexer) -> (str, Span) fails { ParseError } {
+    let n: u64 = src.len()
+    let start: u64 = lex.pos
+    if start >= n || !is_id_start_byte(src[start]) {
+        fail ParseError.at_pos(src, start, .Expected(.Identifier))
+    }
+    advance_scalar(src, mut lex)
+    while lex.pos < n && is_id_continue_byte(src[lex.pos]) {
+        advance_scalar(src, mut lex)
+    }
+    let end: u64 = lex.pos
+    (src_str[start..end].clone(), Span.new(start, end))
+}
+
+/// Parses a citation entry key up to `,`, `close_delim`, whitespace, or control char.
+priv fn lex_key(src_str: str, src: [u8], mut lex: Lexer, close_delim: u8) -> (str, Span) {
+    let n: u64 = src.len()
+    let start: u64 = lex.pos
+    while lex.pos < n && is_key_byte(src[lex.pos], close_delim) {
+        advance_scalar(src, mut lex)
+    }
+    let end: u64 = lex.pos
+    (src_str[start..end].clone(), Span.new(start, end))
+}
+
+/// Parses a `{...}` braced field value with arbitrary nesting up to `lex.max_depth`.
+priv fn lex_braced(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n || src[lex.pos] != '{' {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+    }
+    lex.pos += 1u64
+    let content_start: u64 = lex.pos
+    let depth: u64 = 0u64
+
+    while lex.pos < n {
+        let b: u8 = src[lex.pos]
+        if b == '{' {
+            depth += 1u64
+            if depth > lex.max_depth {
+                fail ParseError.at_pos(src, lex.pos, .MaxDepthExceeded)
+            }
+            lex.pos += 1u64
+        } else if b == '}' {
+            let content_end: u64 = lex.pos
+            lex.pos += 1u64
+            if depth == 0u64 {
+                return SpannedRawChunk {
+                    v: .Normal(src_str[content_start..content_end].clone()),
+                    span: Span.new(content_start, content_end),
+                }
+            }
+            depth -= 1u64
+        } else if b == '\\' {
+            lex.pos += 1u64
+            if lex.pos < n {
+                advance_scalar(src, mut lex)
+            }
+        } else {
+            advance_scalar(src, mut lex)
+        }
+    }
+
+    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+}
+
+/// Parses a `"..."` quoted field value. Double quotes inside nested `{...}` braces do NOT
+/// terminate the string (per BibTeX specification, e.g. `"A {\"quoted\"} word"` or `"M{\"u}ller"`).
+priv fn lex_quoted(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n || src[lex.pos] != '"' {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.QuotationMark))
+    }
+    lex.pos += 1u64
+    let content_start: u64 = lex.pos
+    let brace_depth: u64 = 0u64
+
+    while lex.pos < n {
+        let b: u8 = src[lex.pos]
+        if b == '"' && brace_depth == 0u64 {
+            let content_end: u64 = lex.pos
+            lex.pos += 1u64
+            return SpannedRawChunk {
+                v: .Normal(src_str[content_start..content_end].clone()),
+                span: Span.new(content_start, content_end),
+            }
+        } else if b == '{' {
+            brace_depth += 1u64
+            if brace_depth > lex.max_depth {
+                fail ParseError.at_pos(src, lex.pos, .MaxDepthExceeded)
+            }
+            lex.pos += 1u64
+        } else if b == '}' {
+            if brace_depth > 0u64 {
+                brace_depth -= 1u64
+            }
+            lex.pos += 1u64
+        } else if b == '\\' {
+            lex.pos += 1u64
+            if lex.pos < n {
+                advance_scalar(src, mut lex)
+            }
+        } else {
+            advance_scalar(src, mut lex)
+        }
+    }
+
+    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+}
+
+/// Parses a bare numeric literal (`2026`, `3.14`), rejecting multiple decimal points.
+priv fn lex_number(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
+    let n: u64 = src.len()
+    let start: u64 = lex.pos
+    let has_dot: bool = false
+
+    while lex.pos < n {
+        let b: u8 = src[lex.pos]
+        if std.text.is_ascii_digit(b) {
+            lex.pos += 1u64
+        } else if b == '.' {
+            if !has_dot {
+                has_dot = true
+                lex.pos += 1u64
+            } else {
+                let dot_pos: u64 = lex.pos
+                fail ParseError.at_span(src, Span.new(dot_pos, dot_pos + 1u64), .Unexpected(.DecimalPoint))
+            }
+        } else {
+            let end: u64 = lex.pos
+            return SpannedRawChunk {
+                v: .Normal(src_str[start..end].clone()),
+                span: Span.new(start, end),
+            }
+        }
+    }
+
+    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+}
+
+/// Parses one element of a `#`-concatenated field expression.
+priv fn lex_value_elem(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n {
+        fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    }
+    let b: u8 = src[lex.pos]
+    if b == '{' {
+        lex_braced(src_str, src, mut lex)?
+    } else if b == '"' {
+        lex_quoted(src_str, src, mut lex)?
+    } else if std.text.is_ascii_digit(b) {
+        lex_number(src_str, src, mut lex)?
+    } else if is_id_start_byte(b) {
+        let (id, sp): (str, Span) = lex_ident(src_str, src, mut lex)?
+        SpannedRawChunk { v: .Abbreviation(move id), span: sp }
+    } else {
+        fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    }
+}
+
+/// Parses a `#`-concatenated raw field value (`elem (# elem)*`).
+priv fn lex_field_value(src_str: str, src: [u8], mut lex: Lexer) -> RawField fails { ParseError } {
+    let start: u64 = lex.pos
+    let elems: Vec<SpannedRawChunk> = Vec.new<SpannedRawChunk>()
+    let n: u64 = src.len()
+
+    while true {
+        elems.push(lex_value_elem(src_str, src, mut lex)?)
+        skip_ws_and_comments(src, mut lex)
+        if lex.pos < n && src[lex.pos] == '#' {
+            lex.pos += 1u64
+            skip_ws_and_comments(src, mut lex)
+        } else {
+            break
+        }
+    }
+
+    RawField { chunks: elems, span: Span.new(start, lex.pos) }
+}
+
+/// Parses a single `key = value` pair inside an entry or `@string`.
+priv fn lex_pair(src_str: str, src: [u8], mut lex: Lexer) -> RawPair fails { ParseError } {
+    let (key, key_span): (str, Span) = lex_ident(src_str, src, mut lex)?
+    skip_ws_and_comments(src, mut lex)
+    let n: u64 = src.len()
+    if lex.pos >= n || src[lex.pos] != '=' {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.Equals))
+    }
+    lex.pos += 1u64
+    skip_ws_and_comments(src, mut lex)
+    let value: RawField = lex_field_value(src_str, src, mut lex)?
+    skip_ws_and_comments(src, mut lex)
+    RawPair { key, key_span, value }
+}
+
+/// Parses zero or more comma-separated `key = value` pairs until `close_delim` (`}` or `)`).
+priv fn lex_fields(src_str: str, src: [u8], mut lex: Lexer, close_delim: u8) -> Vec<RawPair> fails { ParseError } {
+    let fields: Vec<RawPair> = Vec.new<RawPair>()
+    let n: u64 = src.len()
+
+    while lex.pos < n {
+        skip_ws_and_comments(src, mut lex)
+        if lex.pos >= n {
+            fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+        }
+        if src[lex.pos] == close_delim {
+            return fields
+        }
+
+        let pair: RawPair = lex_pair(src_str, src, mut lex)?
+        fields.push(move pair)
+        skip_ws_and_comments(src, mut lex)
+
+        if lex.pos >= n {
+            fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+        }
+        if src[lex.pos] == ',' {
+            lex.pos += 1u64
+            skip_ws_and_comments(src, mut lex)
+        } else if src[lex.pos] == close_delim {
+            return fields
+        } else {
+            fail ParseError.at_pos(src, lex.pos, .Expected(.Comma))
+        }
+    }
+
+    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+}
+
+/// Parses a single `@...` entry (`@string`, `@preamble`, `@comment`, or regular entry).
+priv fn lex_entry(src_str: str, src: [u8], mut lex: Lexer, mut res: RawBibliography) fails { ParseError } {
+    let n: u64 = src.len()
+    let entry_start: u64 = lex.pos
+    // Skip '@'
+    lex.pos += 1u64
+    let (kind, kind_span): (str, Span) = lex_ident(src_str, src, mut lex)?
+    skip_ws_and_comments(src, mut lex)
+
+    if lex.pos >= n {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+    }
+    let open_b: u8 = src[lex.pos]
+    let close_delim: u8 = if open_b == '{' {
+        '}'
+    } else if open_b == '(' {
+        ')'
+    } else {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+    }
+    let close_tok: TokenKind = if close_delim == '}' { .ClosingBrace } else { .ClosingParen }
+    lex.pos += 1u64
+    skip_ws_and_comments(src, mut lex)
+
+    if std.text.eq_ignore_ascii_case(kind, "string") {
+        let pairs: Vec<RawPair> = lex_fields(src_str, src, mut lex, close_delim)?
+        for p in move pairs {
+            res.abbreviations.push(move p)
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "preamble") {
+        let pre_val: RawField = lex_field_value(src_str, src, mut lex)?
+        res.preamble.push(move pre_val)
+    } else if std.text.eq_ignore_ascii_case(kind, "comment") {
+        // Consume until the matching closing delimiter (matching BibTeX and typst/biblatex).
+        while lex.pos < n && src[lex.pos] != close_delim {
+            lex.pos += 1u64
+        }
+    } else {
+        let (key, key_span): (str, Span) = lex_key(src_str, src, mut lex, close_delim)
+        skip_ws_and_comments(src, mut lex)
+        if lex.pos >= n || src[lex.pos] != ',' {
+            fail ParseError.at_pos(src, lex.pos, .Expected(.Comma))
+        }
+        lex.pos += 1u64
+        skip_ws_and_comments(src, mut lex)
+        let fields: Vec<RawPair> = lex_fields(src_str, src, mut lex, close_delim)?
+        let entry_end: u64 = lex.pos
+        res.entries.push(RawEntry {
+            key,
+            key_span,
+            kind,
+            kind_span,
+            fields,
+            span: Span.new(entry_start, entry_end),
+        })
+    }
+
+    skip_ws_and_comments(src, mut lex)
+    if lex.pos >= n || src[lex.pos] != close_delim {
+        fail ParseError.at_pos(src, lex.pos, .Expected(close_tok))
+    }
+    lex.pos += 1u64
+}
+
+/// Parses a UTF-8 BibTeX / BibLaTeX string into a `RawBibliography` with explicit `max_depth`.
+pub fn parse_raw_with_depth(src_str: str, max_depth: u64) -> RawBibliography fails { ParseError } {
+    let src: [u8] = src_str
+    let n: u64 = src.len()
+    let start_pos: u64 = if n >= 3u64 && src[0u64] == 0xefu8 && src[1u64] == 0xbbu8 && src[2u64] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let lex: Lexer = Lexer { pos: start_pos, max_depth }
+    let res: RawBibliography = RawBibliography {
+        preamble: Vec.new<RawField>(),
+        entries: Vec.new<RawEntry>(),
+        abbreviations: Vec.new<RawPair>(),
+    }
+
+    while lex.pos < n {
+        skip_ws(src, mut lex)
+        if lex.pos >= n {
+            break
+        }
+        let b: u8 = src[lex.pos]
+        if b == '@' {
+            lex_entry(src_str, src, mut lex, mut res)?
+        } else if b == '%' {
+            skip_comment(src, mut lex)
+        } else {
+            // Free text outside entries is ignored in BibTeX.
+            advance_scalar(src, mut lex)
+        }
+    }
+
+    res
+}
+
+/// Parses a UTF-8 BibTeX / BibLaTeX string into a `RawBibliography` with default `MAX_DEPTH` (128).
+pub fn parse_raw(src_str: str) -> RawBibliography fails { ParseError } {
+    parse_raw_with_depth(src_str, MAX_DEPTH)?
+}
+
+/// Validates UTF-8 bytes and parses them into a `RawBibliography`.
+pub fn parse_raw_bytes(bytes: [u8]) -> RawBibliography fails { ParseError } {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail ParseError.at_pos(bytes, at, .InvalidUtf8)
+    }
+    parse_raw_with_depth(text, MAX_DEPTH)?
+}

@@ -1,0 +1,10 @@
+/// `biblatex`: pure Blood BibTeX & BibLaTeX parser, macro expander,
+/// LaTeX-to-Unicode decoder, typed field evaluators, crossref/xdata resolver,
+/// and BibLaTeX / BibTeX / CSL-JSON serializer.
+Package {
+    name: "biblatex"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

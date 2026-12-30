@@ -1,0 +1,464 @@
+/// Official BibTeX 3-form person parser (`First von Last`, `von Last, First`,
+/// `von Last, Jr, First`) plus BibLaTeX Extended Name Format and `and others`.
+namespace biblatex
+
+/// An author, editor, translator, or institutional contributor.
+@derive(Eq, Show)
+pub struct Person {
+    /// Surname / family name (or full organization name for braced `{Org Name}`).
+    pub name: str,
+    /// Given / first name(s).
+    pub given_name: str,
+    /// Nobiliary particle / von-prefix (e.g. `"van"`, `"de la"`).
+    pub prefix: str,
+    /// Lineage suffix (e.g. `"Jr."`, `"Sr."`, `"III"`).
+    pub suffix: str,
+    /// Optional extended-format identifier override (`id=...`).
+    pub id: Option<str> = .None,
+    /// Optional manual prefix initials (`prefix-i=...`).
+    pub prefix_initials: Option<str> = .None,
+    /// Optional manual given-name initials (`given-i=...`).
+    pub given_initials: Option<str> = .None,
+    /// Optional BibLaTeX `useprefix=true|false` flag.
+    pub use_prefix: Option<bool> = .None,
+}
+
+/// Creates a standard `Person` with `name` (surname) and `given_name`.
+/// For `prefix` or `suffix`, construct `Person { name, given_name, prefix, suffix }` directly.
+pub fn Person.new(name: str, given_name: str) -> Person {
+    Person {
+        name: name.clone(),
+        given_name: given_name.clone(),
+        prefix: "",
+        suffix: "",
+    }
+}
+
+/// True iff this person carries extended-format metadata that classic BibTeX syntax cannot express.
+pub fn Person.requires_extended(p: Person) -> bool {
+    p.id.is_some()
+        || p.use_prefix.is_some()
+        || p.prefix_initials.is_some()
+        || p.given_initials.is_some()
+}
+
+/// Formats `p` in natural display order (`given_name prefix name suffix`).
+pub fn format_person(p: Person) -> str {
+    let out: str = ""
+    if p.given_name.len() > 0u64 {
+        out.push(p.given_name)
+    }
+    if p.prefix.len() > 0u64 {
+        if out.len() > 0u64 { out.push_byte(' ') }
+        out.push(p.prefix)
+    }
+    if p.name.len() > 0u64 {
+        if out.len() > 0u64 { out.push_byte(' ') }
+        out.push(p.name)
+    }
+    if p.suffix.len() > 0u64 {
+        if out.len() > 0u64 { out.push_byte(' ') }
+        out.push(p.suffix)
+    }
+    out
+}
+
+/// Method alias for `format_person(p)`.
+@inline
+pub fn Person.format(p: Person) -> str {
+    format_person(p)
+}
+
+/// Formats `p` in BibTeX comma form (`prefix name, suffix, given_name` or `prefix name, given_name`).
+pub fn format_person_bibtex(p: Person) -> str {
+    let out: str = ""
+    if p.prefix.len() > 0u64 {
+        out.push(p.prefix)
+        out.push_byte(' ')
+    }
+    out.push(p.name)
+    if p.suffix.len() > 0u64 {
+        out.push(", ")
+        out.push(p.suffix)
+        out.push(", ")
+        out.push(p.given_name)
+    } else if p.given_name.len() > 0u64 {
+        out.push(", ")
+        out.push(p.given_name)
+    }
+    out
+}
+
+/// A parsed list of people, tracking whether BibLaTeX's trailing `and others` marker was present.
+@derive(Eq, Show)
+pub struct PersonList {
+    pub people: Vec<Person>,
+    pub and_others: bool,
+}
+
+/// Creates a `PersonList`.
+pub fn PersonList.new(move people: Vec<Person>, and_others: bool) -> PersonList {
+    PersonList { people, and_others }
+}
+
+/// Number of explicitly named people in the list (excluding `and others`).
+@inline
+pub fn PersonList.len(list: PersonList) -> u64 {
+    list.people.len()
+}
+
+/// True iff there are no explicitly named people.
+@inline
+pub fn PersonList.is_empty(list: PersonList) -> bool {
+    list.people.is_empty()
+}
+
+/// True iff the list ended with `and others`.
+@inline
+pub fn PersonList.has_and_others(list: PersonList) -> bool {
+    list.and_others
+}
+
+/// Flattened scalar item with its verbatim flag (used by the BibTeX name splitter).
+@derive(Copy, Eq, Show)
+priv struct ChunkChar {
+    priv c: std.text.Char,
+    priv verbatim: bool,
+}
+
+/// Collects `(char, is_verbatim)` across `chunks`, matching `typst/biblatex::chunk_chars`.
+priv fn collect_chunk_chars(chunks: [SpannedChunk]) -> Vec<ChunkChar> {
+    let out: Vec<ChunkChar> = Vec.new<ChunkChar>()
+    for sc in chunks {
+        let is_verb: bool = sc.v.is_verbatim()
+        let s: view str = sc.v.text()
+        let n: u64 = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            out.push(ChunkChar { c: d.c, verbatim: is_verb })
+            i += d.len
+        }
+    }
+    out
+}
+
+/// Form 1 (0 commas): `First von Last`.
+priv fn parse_person_unified(chunks: [SpannedChunk]) -> Person {
+    let chars: Vec<ChunkChar> = collect_chunk_chars(chunks)
+    let n: u64 = chars.len()
+
+    let word_start: bool = true
+    let capital: bool = false
+    let seen_lowercase: bool = false
+    let seen_uppercase: bool = false
+    let seen_uppercase2: bool = false
+    let cap_new_start: u64 = 0u64
+    let cap_word_end: u64 = 0u64
+    let last_word_start: u64 = 0u64
+    let last_lowercase_start: u64 = 0u64
+
+    for index in 0u64..n {
+        let cc: ChunkChar = chars[index]
+        if is_unicode_ws(cc.c) && !cc.verbatim {
+            word_start = true
+            continue
+        }
+
+        if word_start {
+            last_word_start = index
+            if cc.verbatim || is_unicode_upper(cc.c) {
+                seen_uppercase = true
+                if seen_lowercase && last_lowercase_start >= cap_new_start {
+                    seen_uppercase2 = true
+                    cap_new_start = index
+                }
+                capital = true
+            } else {
+                last_lowercase_start = index
+                seen_lowercase = true
+                capital = false
+            }
+        }
+
+        if capital && !seen_lowercase {
+            cap_word_end = index
+        }
+
+        word_start = false
+    }
+
+    let name: str = ""
+    let given_name: str = ""
+    let prefix: str = ""
+
+    for index in 0u64..n {
+        let cc: ChunkChar = chars[index]
+        let is_given: bool = (index <= cap_word_end
+            && seen_lowercase
+            && seen_uppercase
+            && !(index == 0u64 && is_unicode_lower(cc.c)))
+            || (index < last_word_start && !seen_lowercase)
+        if is_given {
+            std.text.push_char(mut given_name, cc.c)
+        } else {
+            let is_prefix: bool = (index < cap_new_start && cap_new_start > cap_word_end)
+                || (index < last_word_start
+                    && (!seen_uppercase2
+                        || (last_word_start == last_lowercase_start && index < cap_new_start)))
+            if is_prefix {
+                std.text.push_char(mut prefix, cc.c)
+            } else {
+                std.text.push_char(mut name, cc.c)
+            }
+        }
+    }
+
+    let (name_trim, _): (view str, u64) = trim_start_with_diff(name)
+    let given_trim: view str = trim_end_view(given_name)
+    let prefix_trim: view str = trim_ws_view(prefix)
+
+    Person {
+        name: name_trim.to_owned(),
+        given_name: given_trim.to_owned(),
+        prefix: prefix_trim.to_owned(),
+        suffix: "",
+    }
+}
+
+/// Form 2 (1 comma): `von Last, First`.
+priv fn parse_person_single_comma(s1: [SpannedChunk], s2: [SpannedChunk]) -> Person {
+    let s2_fmt: str = format_verbatim(s2)
+    if s2.len() == 0u64 || (s2.len() == 1u64 && s2_fmt.len() == 0u64) {
+        let formatted: str = format_verbatim(s1)
+        let last_space: u64 = 0u64
+        let flen: u64 = formatted.len()
+        for i in 0u64..flen {
+            if formatted.byte(i) == ' ' {
+                last_space = i
+            }
+        }
+        let pref: view str = trim_end_view(formatted[0u64..last_space])
+        let (last_v, _): (view str, u64) = trim_start_with_diff(formatted[last_space..flen])
+        return Person { name: last_v.to_owned(), given_name: "", prefix: pref.to_owned(), suffix: "" }
+    }
+
+    let chars: Vec<ChunkChar> = collect_chunk_chars(s1)
+    let n: u64 = chars.len()
+    let word_start: bool = true
+    let has_lower_end: bool = false
+    let last_lower_end: u64 = 0u64
+    let is_lowercase: bool = false
+    let last_word_start: u64 = 0u64
+    let has_seen_upper: bool = false
+
+    for index in 0u64..n {
+        let cc: ChunkChar = chars[index]
+        if is_unicode_ws(cc.c) && !cc.verbatim {
+            word_start = true
+            continue
+        }
+
+        if word_start {
+            last_word_start = index
+            if is_unicode_lower(cc.c) || cc.verbatim {
+                is_lowercase = true
+            } else {
+                is_lowercase = false
+                has_seen_upper = true
+            }
+        }
+
+        if is_lowercase {
+            has_lower_end = true
+            last_lower_end = index
+        }
+
+        word_start = false
+    }
+
+    let name: str = ""
+    let prefix: str = ""
+    for index in 0u64..n {
+        let cc: ChunkChar = chars[index]
+        let in_prefix: bool = (has_lower_end && index <= last_lower_end && has_seen_upper)
+            || (!has_seen_upper && index < last_word_start)
+        if in_prefix {
+            std.text.push_char(mut prefix, cc.c)
+        } else if has_seen_upper || index >= last_word_start {
+            std.text.push_char(mut name, cc.c)
+        }
+    }
+
+    let (name_trim, _): (view str, u64) = trim_start_with_diff(name)
+    let (given_trim, _): (view str, u64) = trim_start_with_diff(s2_fmt)
+    let prefix_trim: view str = trim_end_view(prefix)
+
+    Person {
+        name: name_trim.to_owned(),
+        given_name: given_trim.to_owned(),
+        prefix: prefix_trim.to_owned(),
+        suffix: "",
+    }
+}
+
+/// Form 3 (2+ commas): `von Last, Suffix, First`.
+priv fn parse_person_two_commas(s1: [SpannedChunk], s2: [SpannedChunk], s3: [SpannedChunk]) -> Person {
+    let p: Person = parse_person_single_comma(s1, s3)
+    p.suffix = format_verbatim(s2)
+    p
+}
+
+/// Parses BibLaTeX Extended Name Format (`given=..., family=..., prefix=..., suffix=..., useprefix=...`).
+priv fn parse_person_extended(chunks: [SpannedChunk]) -> Person {
+    let name: str = ""
+    let given_name: str = ""
+    let prefix: str = ""
+    let suffix: str = ""
+    let id: Option<str> = .None
+    let prefix_initials: Option<str> = .None
+    let given_initials: Option<str> = .None
+    let use_prefix: Option<bool> = .None
+
+    let items: Vec<Vec<SpannedChunk>> = split_token_lists(chunks, ",")
+    for item in items {
+        let (k_chunks, v_chunks): (Vec<SpannedChunk>, Vec<SpannedChunk>) = split_at_normal_byte(item, '=', true)
+        let k_raw: str = format_verbatim(k_chunks)
+        let k: view str = trim_ws_view(k_raw)
+        let v_raw: str = format_verbatim(v_chunks)
+        let v: str = trim_ws_view(v_raw).to_owned()
+        if k == "family" {
+            name = move v
+        } else if k == "given" {
+            given_name = move v
+        } else if k == "prefix" {
+            prefix = move v
+        } else if k == "suffix" {
+            suffix = move v
+        } else if k == "id" {
+            id = .Some(move v)
+        } else if k == "prefix-i" {
+            prefix_initials = .Some(move v)
+        } else if k == "given-i" {
+            given_initials = .Some(move v)
+        } else if k == "useprefix" {
+            use_prefix = .Some(v == "true")
+        }
+    }
+
+    Person {
+        name,
+        given_name,
+        prefix,
+        suffix,
+        id,
+        prefix_initials,
+        given_initials,
+        use_prefix,
+    }
+}
+
+/// Parses one `Person` from a chunk slice using BibLaTeX Extended Name Format (if `=` is present)
+/// or the official BibTeX 3-form name algorithm.
+pub fn parse_person(chunks: [SpannedChunk]) -> Person {
+    for sc in chunks {
+        if sc.v.text().contains("=") {
+            return parse_person_extended(chunks)
+        }
+    }
+
+    let commas: u64 = count_normal_byte(chunks, ',')
+    if commas == 0u64 {
+        parse_person_unified(chunks)
+    } else if commas == 1u64 {
+        let (v1, v2): (Vec<SpannedChunk>, Vec<SpannedChunk>) = split_at_normal_byte(chunks, ',', true)
+        parse_person_single_comma(v1, v2)
+    } else {
+        let (v1, rest): (Vec<SpannedChunk>, Vec<SpannedChunk>) = split_at_normal_byte(chunks, ',', true)
+        let (v2, v3): (Vec<SpannedChunk>, Vec<SpannedChunk>) = split_at_normal_byte(rest, ',', true)
+        parse_person_two_commas(v1, v2, v3)
+    }
+}
+
+/// Parses a `PersonList` from a chunk slice, splitting on `and` outside verbatim `{...}` braces
+/// and handling trailing `and others`.
+pub fn parse_person_list(chunks: [SpannedChunk]) -> PersonList {
+    let parts: Vec<Vec<SpannedChunk>> = split_token_lists_with_kw(chunks, "and")
+    let n: u64 = parts.len()
+    let and_others: bool = false
+
+    if n > 1u64 {
+        let last_txt: str = format_verbatim(parts[n - 1u64])
+        if trim_ws_view(last_txt) == "others" {
+            and_others = true
+        }
+    }
+
+    let limit: u64 = if and_others { n - 1u64 } else { n }
+    let people: Vec<Person> = Vec.with_capacity<Person>(limit)
+    for i in 0u64..limit {
+        people.push(parse_person(parts[i]))
+    }
+
+    PersonList { people, and_others }
+}
+
+/// Serializes a `Person` back into a `Vec<SpannedChunk>`.
+pub fn person_to_chunks(p: Person) -> Vec<SpannedChunk> {
+    if p.requires_extended() {
+        let res: str = "given={${p.given_name}}, family={${p.name}}, prefix={${p.prefix}}, suffix={${p.suffix}}"
+        if p.id is .Some(id_val) {
+            res.push(", id={")
+            res.push(id_val)
+            res.push_byte('}')
+        }
+        if p.prefix_initials is .Some(pi) {
+            res.push(", prefix-i={")
+            res.push(pi)
+            res.push_byte('}')
+        }
+        if p.given_initials is .Some(gi) {
+            res.push(", given-i={")
+            res.push(gi)
+            res.push_byte('}')
+        }
+        if p.use_prefix is .Some(up) {
+            res.push(", useprefix={")
+            std.text.push_bool(mut res, up)
+            res.push_byte('}')
+        }
+        [normal_chunk(move res)]
+    } else {
+        let out: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
+        let pref_normal: str = ""
+        if p.prefix.len() > 0u64 {
+            let d0: std.text.Decoded = std.text.decode_char(p.prefix, 0u64)
+            if is_unicode_upper(d0.c) {
+                out.push(verbatim_chunk(p.prefix.clone()))
+                pref_normal = " "
+            } else {
+                pref_normal = "${p.prefix} "
+            }
+        }
+        let body: str = if p.suffix.len() > 0u64 {
+            "${pref_normal}${p.name}, ${p.suffix}, ${p.given_name}"
+        } else {
+            "${pref_normal}${p.name}, ${p.given_name}"
+        }
+        out.push(normal_chunk(move body))
+        out
+    }
+}
+
+/// Serializes a `PersonList` back into `Vec<SpannedChunk>`.
+pub fn person_list_to_chunks(list: PersonList) -> Vec<SpannedChunk> {
+    let per_person: Vec<Vec<SpannedChunk>> = Vec.with_capacity<Vec<SpannedChunk>>(list.people.len())
+    for p in list.people {
+        per_person.push(person_to_chunks(p))
+    }
+    let out: Vec<SpannedChunk> = join_chunk_vecs(per_person, " and ")
+    if list.and_others {
+        out.push(normal_chunk(" and others"))
+    }
+    out
+}

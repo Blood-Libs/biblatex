@@ -1,0 +1,951 @@
+/// EDTF / ISO-8601 date parser (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, ranges, `~`/`?`/`%`,
+/// BCE/negative years, `X` unspecified digits, timestamps) and legacy `year`/`month`/`day` parsing.
+namespace biblatex
+
+/// A timezone offset attached to a `Time`.
+@derive(Copy, Eq, Show)
+pub enum TimeOffset {
+    Utc,
+    Offset {
+        pub positive: bool,
+        pub hours: u8,
+        pub minutes: u8,
+    },
+}
+
+/// Creates a signed hour/minute timezone offset.
+pub fn TimeOffset.offset(positive: bool, hours: u8, minutes: u8) -> TimeOffset {
+    .Offset { positive, hours, minutes }
+}
+
+/// Creates a timezone offset from a signed whole hour count.
+pub fn TimeOffset.offset_hour(hour: i32) -> TimeOffset {
+    if hour < 0i32 {
+        .Offset { positive: false, hours: (-hour).to_u8(), minutes: 0u8 }
+    } else {
+        .Offset { positive: true, hours: hour.to_u8(), minutes: 0u8 }
+    }
+}
+
+/// Converts a `TimeOffset` into signed seconds relative to UTC.
+pub fn TimeOffset.to_seconds(o: TimeOffset) -> i64 {
+    match o {
+        .Utc => 0i64,
+        .Offset { positive, hours, minutes } => {
+            let secs: i64 = hours.to_i64() * 3600i64 + minutes.to_i64() * 60i64
+            if positive { secs } else { -secs }
+        }
+    }
+}
+
+/// Time of day (`hour`: 0..=23, `minute`: 0..=59, `second`: 0..=59) with optional timezone offset.
+@derive(Copy, Eq, Show)
+pub struct Time {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub offset: Option<TimeOffset>,
+}
+
+/// Constructs a `Time` without timezone offset if in range.
+pub fn Time.from_hms(hour: u8, minute: u8, second: u8) -> Option<Time> {
+    if hour > 23u8 || minute > 59u8 || second > 59u8 {
+        return .None
+    }
+    .Some(Time { hour, minute, second, offset: .None })
+}
+
+/// Constructs a `Time` with timezone offset if in range.
+pub fn Time.from_hms_offset(hour: u8, minute: u8, second: u8, offset: TimeOffset) -> Option<Time> {
+    if hour > 23u8 || minute > 59u8 || second > 59u8 {
+        return .None
+    }
+    .Some(Time { hour, minute, second, offset: .Some(offset) })
+}
+
+/// Seconds since midnight UTC (subtracting any offset).
+pub fn Time.to_utc_seconds(t: Time) -> i64 {
+    let secs: i64 = t.hour.to_i64() * 3600i64 + t.minute.to_i64() * 60i64 + t.second.to_i64()
+    match t.offset {
+        .Some(off) => secs - off.to_seconds(),
+        .None => secs,
+    }
+}
+
+/// Calendar date and optional time.
+///
+/// - `year`: astronomical year numbering (`2026` = 2026 CE, `0` = 1 BCE, `-44` = 45 BCE / `-0044`).
+/// - `month`: 1-based month (`1..=12`), or `.None`.
+/// - `day`: 1-based day (`1..=31`), or `.None`.
+@derive(Copy, Eq, Show)
+pub struct Datetime {
+    pub year: i32,
+    pub month: Option<u8>,
+    pub day: Option<u8>,
+    pub time: Option<Time>,
+}
+
+/// Formats an integer with at least `width` leading zeros (and leading `-` for negative values).
+priv fn push_padded_year(mut out: str, year: i32) {
+    let abs_y: u64 = if year < 0i32 {
+        out.push_byte('-')
+        (-year.to_i64()).to_u64()
+    } else {
+        year.to_u64()
+    }
+    if abs_y < 10u64 {
+        out.push("000")
+    } else if abs_y < 100u64 {
+        out.push("00")
+    } else if abs_y < 1000u64 {
+        out.push_byte('0')
+    }
+    std.text.push_u64(mut out, abs_y)
+}
+
+/// Appends a 2-digit zero-padded number (`01`..`99`).
+priv fn push_two_digits(mut out: str, v: u8) {
+    if v < 10u8 {
+        out.push_byte('0')
+    }
+    std.text.push_u64(mut out, v.to_u64())
+}
+
+/// Formats `dt` as ISO-8601 (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`).
+pub fn Datetime.format(dt: Datetime) -> str {
+    let out: str = ""
+    push_padded_year(mut out, dt.year)
+    if dt.month is .Some(m) {
+        out.push_byte('-')
+        push_two_digits(mut out, m)
+        if dt.day is .Some(d) {
+            out.push_byte('-')
+            push_two_digits(mut out, d)
+        }
+    }
+    out
+}
+
+/// Expands `dt` into classic BibTeX `(field, value)` pairs (`year`, `month`, `day`).
+pub fn Datetime.to_fieldset(dt: Datetime) -> Vec<(str, str)> {
+    let y: str = ""
+    push_padded_year(mut y, dt.year)
+    let out: Vec<(str, str)> = [("year", move y)]
+    if dt.month is .Some(m) {
+        let ms: str = ""
+        push_two_digits(mut ms, m)
+        out.push(("month", move ms))
+        if dt.day is .Some(d) {
+            let ds: str = ""
+            push_two_digits(mut ds, d)
+            out.push(("day", move ds))
+        }
+    }
+    out
+}
+
+/// Compares two `Datetime` values chronologically when they have comparable precision.
+pub fn Datetime.partial_cmp(a: Datetime, b: Datetime) -> Option<Ordering> {
+    if a.year < b.year { return .Some(.Less) }
+    if a.year > b.year { return .Some(.Greater) }
+
+    match (a.month, b.month) {
+        (.Some(am), .Some(bm)) => {
+            if am < bm { return .Some(.Less) }
+            if am > bm { return .Some(.Greater) }
+        }
+        (.None, .None) => return .Some(.Equal),
+        _ => return .None,
+    }
+
+    match (a.day, b.day) {
+        (.Some(ad), .Some(bd)) => {
+            if ad < bd { return .Some(.Less) }
+            if ad > bd { return .Some(.Greater) }
+        }
+        (.None, .None) => return .Some(.Equal),
+        _ => return .None,
+    }
+
+    match (a.time, b.time) {
+        (.Some(at), .Some(bt)) => {
+            match (at.offset, bt.offset) {
+                (.Some(_), .Some(_)) | (.None, .None) => {
+                    let sa: i64 = at.to_utc_seconds()
+                    let sb: i64 = bt.to_utc_seconds()
+                    if sa < sb { .Some(.Less) } else if sa > sb { .Some(.Greater) } else { .Some(.Equal) }
+                }
+                _ => .None,
+            }
+        }
+        (.None, .None) => .Some(.Equal),
+        _ => .None,
+    }
+}
+
+/// A single date point or an open/closed EDTF date interval.
+@derive(Copy, Eq, Show)
+pub enum DateValue {
+    At(Datetime),
+    After(Datetime),
+    Before(Datetime),
+    Between(Datetime, Datetime),
+}
+
+/// A parsed EDTF / ISO-8601 / legacy BibTeX date with certainty & approximation flags.
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub value: DateValue,
+    pub uncertain: bool,
+    pub approximate: bool,
+}
+
+/// Formats a `Date` into EDTF / ISO-8601 notation (e.g. `2026-12-30`, `2020/2026`, `2020~`).
+pub fn Date.format(d: Date) -> str {
+    let out: str = match d.value {
+        .At(dt) => dt.format(),
+        .After(start) => "${start.format()}/..",
+        .Before(end) => "../${end.format()}",
+        .Between(start, end) => "${start.format()}/${end.format()}",
+    }
+    if d.approximate && d.uncertain {
+        out.push_byte('%')
+    } else if d.approximate {
+        out.push_byte('~')
+    } else if d.uncertain {
+        out.push_byte('?')
+    }
+    out
+}
+
+/// Converts `d` into a `Vec<SpannedChunk>` containing its EDTF string.
+pub fn Date.to_chunks(d: Date) -> Vec<SpannedChunk> {
+    [normal_chunk(d.format())]
+}
+
+/// Expands `d` into classic BibTeX field pairs (`year`/`month`/`day` and `endyear`/`endmonth`/`endday`).
+pub fn Date.to_fieldset(d: Date) -> Vec<(str, str)> {
+    match d.value {
+        .At(dt) | .After(dt) | .Before(dt) => dt.to_fieldset(),
+        .Between(start, end) => {
+            let out: Vec<(str, str)> = start.to_fieldset()
+            for pair in end.to_fieldset() {
+                out.push(("end${pair.0}", pair.1.clone()))
+            }
+            out
+        }
+    }
+}
+
+/// Returns the number of calendar days in 1-based `month` (`1..=12`) of astronomical `year`.
+pub fn days_in_month(month: u8, year: i32) -> u8 {
+    if month == 2u8 {
+        if year % 4i32 == 0i32 && (year % 100i32 != 0i32 || year % 400i32 == 0i32) {
+            29u8
+        } else {
+            28u8
+        }
+    } else if month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8 {
+        30u8
+    } else {
+        31u8
+    }
+}
+
+/// Maps a BibTeX month abbreviation (`jan`..`dec`, `june`, `july`, `sept`) to `(EnglishName, 1..=12)`.
+pub fn month_for_abbr(abbr: str) -> Option<(str, u8)> {
+    if std.text.eq_ignore_ascii_case(abbr, "jan") { return .Some(("January", 1u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "feb") { return .Some(("February", 2u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "mar") { return .Some(("March", 3u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "apr") { return .Some(("April", 4u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "may") { return .Some(("May", 5u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "jun") || std.text.eq_ignore_ascii_case(abbr, "june") {
+        return .Some(("June", 6u8))
+    }
+    if std.text.eq_ignore_ascii_case(abbr, "jul") || std.text.eq_ignore_ascii_case(abbr, "july") {
+        return .Some(("July", 7u8))
+    }
+    if std.text.eq_ignore_ascii_case(abbr, "aug") { return .Some(("August", 8u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "sep") || std.text.eq_ignore_ascii_case(abbr, "sept") {
+        return .Some(("September", 9u8))
+    }
+    if std.text.eq_ignore_ascii_case(abbr, "oct") { return .Some(("October", 10u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "nov") { return .Some(("November", 11u8)) }
+    if std.text.eq_ignore_ascii_case(abbr, "dec") { return .Some(("December", 12u8)) }
+    .None
+}
+
+/// Maps a full English month name (`January`..`December`) case-insensitively to `1..=12`.
+pub fn month_for_name(name: str) -> Option<u8> {
+    if std.text.eq_ignore_ascii_case(name, "january") { return .Some(1u8) }
+    if std.text.eq_ignore_ascii_case(name, "february") { return .Some(2u8) }
+    if std.text.eq_ignore_ascii_case(name, "march") { return .Some(3u8) }
+    if std.text.eq_ignore_ascii_case(name, "april") { return .Some(4u8) }
+    if std.text.eq_ignore_ascii_case(name, "may") { return .Some(5u8) }
+    if std.text.eq_ignore_ascii_case(name, "june") { return .Some(6u8) }
+    if std.text.eq_ignore_ascii_case(name, "july") { return .Some(7u8) }
+    if std.text.eq_ignore_ascii_case(name, "august") { return .Some(8u8) }
+    if std.text.eq_ignore_ascii_case(name, "september") { return .Some(9u8) }
+    if std.text.eq_ignore_ascii_case(name, "october") { return .Some(10u8) }
+    if std.text.eq_ignore_ascii_case(name, "november") { return .Some(11u8) }
+    if std.text.eq_ignore_ascii_case(name, "december") { return .Some(12u8) }
+    .None
+}
+
+/// Simple byte cursor for date/time parsing.
+@derive(Copy)
+priv struct DateCursor {
+    priv pos: u64,
+}
+
+priv fn dc_skip_ws(b: [u8], mut dc: DateCursor) {
+    let n: u64 = b.len()
+    while dc.pos < n && std.text.is_ascii_space(b[dc.pos]) {
+        dc.pos += 1u64
+    }
+}
+
+priv fn dc_eat_digits(b: [u8], mut dc: DateCursor) -> (u64, u64) {
+    let start: u64 = dc.pos
+    let n: u64 = b.len()
+    while dc.pos < n && std.text.is_ascii_digit(b[dc.pos]) {
+        dc.pos += 1u64
+    }
+    (start, dc.pos)
+}
+
+priv fn dc_parse_u64_digits(b: [u8], start: u64, end: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in start..end {
+        acc = acc * 10u64 + (b[i] - '0').to_u64()
+    }
+    acc
+}
+
+priv fn dc_parse_signed_int(b: [u8], mut dc: DateCursor, min_digits: u64, max_digits: u64) -> Option<i32> {
+    dc_skip_ws(b, mut dc)
+    let n: u64 = b.len()
+    let positive: bool = true
+    if dc.pos < n && (b[dc.pos] == '+' || b[dc.pos] == '-') {
+        if b[dc.pos] == '-' {
+            positive = false
+        }
+        dc.pos += 1u64
+    }
+    dc_skip_ws(b, mut dc)
+    let (ds, de): (u64, u64) = dc_eat_digits(b, mut dc)
+    let dlen: u64 = de - ds
+    if dlen < min_digits || dlen > max_digits {
+        return .None
+    }
+    let val: i32 = dc_parse_u64_digits(b, ds, de).to_i32()
+    .Some(if positive { val } else { -val })
+}
+
+priv fn dc_parse_unsigned_u8(b: [u8], mut dc: DateCursor, min_digits: u64, max_digits: u64) -> Option<u8> {
+    dc_skip_ws(b, mut dc)
+    let (ds, de): (u64, u64) = dc_eat_digits(b, mut dc)
+    let dlen: u64 = de - ds
+    if dlen < min_digits || dlen > max_digits {
+        return .None
+    }
+    let val: u64 = dc_parse_u64_digits(b, ds, de)
+    if val > 255u64 {
+        return .None
+    }
+    .Some(val.to_u8())
+}
+
+priv fn dc_parse_hyphen(b: [u8], mut dc: DateCursor) fails { TypeError } {
+    let start: u64 = dc.pos
+    dc_skip_ws(b, mut dc)
+    let n: u64 = b.len()
+    if dc.pos >= n || b[dc.pos] != '-' {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    while dc.pos < n && b[dc.pos] == '-' {
+        dc.pos += 1u64
+    }
+}
+
+priv fn dc_parse_colon(b: [u8], mut dc: DateCursor) fails { TypeError } {
+    let start: u64 = dc.pos
+    dc_skip_ws(b, mut dc)
+    let n: u64 = b.len()
+    if dc.pos >= n || b[dc.pos] != ':' {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    dc.pos += 1u64
+}
+
+priv fn dc_parse_month(b: [u8], mut dc: DateCursor) -> u8 fails { TypeError } {
+    let start: u64 = dc.pos
+    let m: u8 = match dc_parse_unsigned_u8(b, mut dc, 1u64, 2u64) {
+        .Some(v) => v,
+        .None => fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat),
+    }
+    if m < 1u8 || m > 12u8 {
+        fail TypeError.new(Span.new(start, dc.pos), .MonthOutOfRange)
+    }
+    m
+}
+
+priv fn dc_parse_day(b: [u8], mut dc: DateCursor) -> u8 fails { TypeError } {
+    let start: u64 = dc.pos
+    let d: u8 = match dc_parse_unsigned_u8(b, mut dc, 1u64, 2u64) {
+        .Some(v) => v,
+        .None => fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat),
+    }
+    if d < 1u8 || d > 31u8 {
+        fail TypeError.new(Span.new(start, dc.pos), .DayOutOfRange)
+    }
+    d
+}
+
+priv fn dc_parse_hour(b: [u8], mut dc: DateCursor) -> u8 fails { TypeError } {
+    let start: u64 = dc.pos
+    let h: u8 = match dc_parse_unsigned_u8(b, mut dc, 1u64, 2u64) {
+        .Some(v) => v,
+        .None => fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat),
+    }
+    if h > 23u8 {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidNumber)
+    }
+    h
+}
+
+priv fn dc_parse_min_or_sec(b: [u8], mut dc: DateCursor) -> u8 fails { TypeError } {
+    let start: u64 = dc.pos
+    let v: u8 = match dc_parse_unsigned_u8(b, mut dc, 1u64, 2u64) {
+        .Some(x) => x,
+        .None => fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat),
+    }
+    if v > 59u8 {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidNumber)
+    }
+    v
+}
+
+priv fn dc_parse_offset(b: [u8], mut dc: DateCursor) -> TimeOffset fails { TypeError } {
+    dc_skip_ws(b, mut dc)
+    let n: u64 = b.len()
+    let start: u64 = dc.pos
+    if dc.pos >= n {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    let ch: u8 = b[dc.pos]
+    dc.pos += 1u64
+    if ch == 'Z' {
+        dc_skip_ws(b, mut dc)
+        if dc.pos < n {
+            fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+        }
+        return .Utc
+    }
+    if ch == '+' || ch == '-' {
+        let positive: bool = ch == '+'
+        let hours: u8 = dc_parse_hour(b, mut dc)?
+        dc_skip_ws(b, mut dc)
+        if dc.pos >= n {
+            return .Offset { positive, hours, minutes: 0u8 }
+        }
+        dc_parse_colon(b, mut dc)?
+        let minutes: u8 = dc_parse_min_or_sec(b, mut dc)?
+        dc_skip_ws(b, mut dc)
+        if dc.pos < n {
+            fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+        }
+        return .Offset { positive, hours, minutes }
+    }
+    fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+}
+
+/// Parses an ISO-8601 / EDTF `Datetime` (with optional time and timezone offset).
+pub fn Datetime.parse(src: str) -> Datetime fails { TypeError } {
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let dc: DateCursor = DateCursor { pos: 0u64 }
+    let start: u64 = 0u64
+
+    // Try 4-digit year first; fall back to 2-digit short year (`00..49` -> 20xx, `50..99` -> 19xx).
+    let year: i32 = match dc_parse_signed_int(b, mut dc, 4u64, 4u64) {
+        .Some(y) => y,
+        .None => {
+            dc.pos = start
+            match dc_parse_signed_int(b, mut dc, 2u64, 2u64) {
+                .Some(sy) => {
+                    if sy < 0i32 {
+                        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+                    } else if sy < 50i32 {
+                        sy + 2000i32
+                    } else {
+                        sy + 1900i32
+                    }
+                }
+                .None => fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat),
+            }
+        }
+    }
+
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime { year, month: .None, day: .None, time: .None }
+    }
+
+    dc_parse_hyphen(b, mut dc)?
+    let m: u8 = dc_parse_month(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime { year, month: .Some(m), day: .None, time: .None }
+    }
+
+    dc_parse_hyphen(b, mut dc)?
+    let d: u8 = dc_parse_day(b, mut dc)?
+    if d > days_in_month(m, year) {
+        fail TypeError.new(Span.new(start, dc.pos), .DayOutOfRange)
+    }
+
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime { year, month: .Some(m), day: .Some(d), time: .None }
+    }
+
+    if b[dc.pos] != 'T' && b[dc.pos] != 't' {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    dc.pos += 1u64
+
+    let hour: u8 = dc_parse_hour(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime {
+            year,
+            month: .Some(m),
+            day: .Some(d),
+            time: .Some(Time { hour, minute: 0u8, second: 0u8, offset: .None }),
+        }
+    }
+
+    dc_parse_colon(b, mut dc)?
+    let minute: u8 = dc_parse_min_or_sec(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime {
+            year,
+            month: .Some(m),
+            day: .Some(d),
+            time: .Some(Time { hour, minute, second: 0u8, offset: .None }),
+        }
+    }
+
+    dc_parse_colon(b, mut dc)?
+    let second: u8 = dc_parse_min_or_sec(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    if dc.pos >= n {
+        return Datetime {
+            year,
+            month: .Some(m),
+            day: .Some(d),
+            time: .Some(Time { hour, minute, second, offset: .None }),
+        }
+    }
+
+    let off: TimeOffset = dc_parse_offset(b, mut dc)?
+    Datetime {
+        year,
+        month: .Some(m),
+        day: .Some(d),
+        time: .Some(Time { hour, minute, second, offset: .Some(off) }),
+    }
+}
+
+/// Parses EDTF unspecified-digit ranges like `19XX`, `198X`, `1999-XX`, `1999-05-XX`.
+priv fn parse_x_range(src: str) -> (Datetime, Datetime) fails { TypeError } {
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let dc: DateCursor = DateCursor { pos: 0u64 }
+    dc_skip_ws(b, mut dc)
+
+    let (ys, ye): (u64, u64) = dc_eat_digits(b, mut dc)
+    let sure_digits: u64 = ye - ys
+    let x_start: u64 = dc.pos
+    while dc.pos < n && b[dc.pos] == 'X' {
+        dc.pos += 1u64
+    }
+    let x_count: u64 = dc.pos - x_start
+
+    if sure_digits < 2u64 || sure_digits + x_count != 4u64 {
+        fail TypeError.new(Span.new(0u64, dc.pos), .WrongNumberOfDigits)
+    }
+
+    let mult: i32 = if sure_digits == 2u64 {
+        100i32
+    } else if sure_digits == 3u64 {
+        10i32
+    } else {
+        1i32
+    }
+    let year: i32 = dc_parse_u64_digits(b, ys, ye).to_i32() * mult
+    if sure_digits != 4u64 {
+        dc_skip_ws(b, mut dc)
+        if dc.pos < n {
+            fail TypeError.new(Span.new(dc.pos, n), .InvalidFormat)
+        }
+        return (
+            Datetime { year, month: .None, day: .None, time: .None },
+            Datetime { year: year + (mult - 1i32), month: .None, day: .None, time: .None },
+        )
+    }
+
+    dc_parse_hyphen(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    let mx_start: u64 = dc.pos
+    while dc.pos < n && b[dc.pos] == 'X' {
+        dc.pos += 1u64
+    }
+    let mx_count: u64 = dc.pos - mx_start
+    if mx_count == 2u64 {
+        dc_skip_ws(b, mut dc)
+        if dc.pos < n {
+            dc_parse_hyphen(b, mut dc)?
+            dc_skip_ws(b, mut dc)
+            let dx_start: u64 = dc.pos
+            while dc.pos < n && b[dc.pos] == 'X' {
+                dc.pos += 1u64
+            }
+            if dc.pos - dx_start != 2u64 {
+                fail TypeError.new(Span.new(dx_start, dc.pos), .InvalidFormat)
+            }
+            dc_skip_ws(b, mut dc)
+            if dc.pos < n {
+                fail TypeError.new(Span.new(dc.pos, n), .InvalidFormat)
+            }
+        }
+        return (
+            Datetime { year, month: .Some(1u8), day: .None, time: .None },
+            Datetime { year, month: .Some(12u8), day: .None, time: .None },
+        )
+    } else if mx_count > 0u64 {
+        fail TypeError.new(Span.new(mx_start, dc.pos), .WrongNumberOfDigits)
+    }
+
+    let (ms, me): (u64, u64) = dc_eat_digits(b, mut dc)
+    if me - ms != 2u64 {
+        fail TypeError.new(Span.new(ms, me), .WrongNumberOfDigits)
+    }
+    let m: u8 = dc_parse_u64_digits(b, ms, me).to_u8()
+    if m < 1u8 || m > 12u8 {
+        fail TypeError.new(Span.new(ms, me), .MonthOutOfRange)
+    }
+
+    dc_parse_hyphen(b, mut dc)?
+    dc_skip_ws(b, mut dc)
+    let dx_start2: u64 = dc.pos
+    while dc.pos < n && b[dc.pos] == 'X' {
+        dc.pos += 1u64
+    }
+    if dc.pos - dx_start2 == 2u64 {
+        dc_skip_ws(b, mut dc)
+        if dc.pos < n {
+            fail TypeError.new(Span.new(dc.pos, n), .InvalidFormat)
+        }
+        let max_day: u8 = days_in_month(m, year)
+        return (
+            Datetime { year, month: .Some(m), day: .Some(1u8), time: .None },
+            Datetime { year, month: .Some(m), day: .Some(max_day), time: .None },
+        )
+    }
+
+    fail TypeError.new(Span.new(dc.pos, dc.pos), .InvalidFormat)
+}
+
+/// Checks if one side of an EDTF `/` range is open (`""` or `".."`).
+priv fn is_open_range_side(s: str) -> bool {
+    let tv: view str = trim_ws_view(s)
+    tv.len() == 0u64 || tv == ".."
+}
+
+/// Parses an EDTF / ISO-8601 `Date` from a chunk slice (e.g. `2026`, `2020-05-12`,
+/// `2020/2026`, `2020/`, `/2026`, `19XX~`, `2017-10-25?`, `-0044`).
+pub fn Date.parse(chunks: [SpannedChunk]) -> Date fails { TypeError } {
+    let span: Span = chunks_span(chunks)
+    let raw: str = std.text.ascii_upper_str(format_verbatim(chunks))
+    let trimmed: view str = trim_end_view(raw)
+    let tlen: u64 = trimmed.len()
+
+    let is_both: bool = tlen > 0u64 && trimmed.byte(tlen - 1u64) == '%'
+    let is_uncertain: bool = is_both || (tlen > 0u64 && trimmed.byte(tlen - 1u64) == '?')
+    let is_approximate: bool = is_both || (tlen > 0u64 && trimmed.byte(tlen - 1u64) == '~')
+    let body: view str = if is_uncertain || is_approximate {
+        trimmed[0u64..tlen - 1u64]
+    } else {
+        trimmed
+    }
+
+    let val: DateValue = if body.contains("X") {
+        let (d1, d2): (Datetime, Datetime) = try {
+            parse_x_range(body)?
+        } catch {
+            TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start), kind)
+        }
+        .Between(d1, d2)
+    } else {
+        let slash_opt: Option<u64> = try {
+            .Some(body.find("/")?)
+        } catch {
+            NotFound {} => .None
+        }
+        match slash_opt {
+            .Some(pos) => {
+                let s1: view str = body[0u64..pos]
+                let s2: view str = body[pos + 1u64..body.len()]
+                let o1: bool = is_open_range_side(s1)
+                let o2: bool = is_open_range_side(s2)
+                if !o1 && !o2 {
+                    let d1: Datetime = try {
+                        Datetime.parse(s1)?
+                    } catch {
+                        TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start), kind)
+                    }
+                    let d2: Datetime = try {
+                        Datetime.parse(s2)?
+                    } catch {
+                        TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start + pos + 1u64), kind)
+                    }
+                    .Between(d1, d2)
+                } else if !o1 && o2 {
+                    let d1: Datetime = try {
+                        Datetime.parse(s1)?
+                    } catch {
+                        TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start), kind)
+                    }
+                    .After(d1)
+                } else if o1 && !o2 {
+                    let d2: Datetime = try {
+                        Datetime.parse(s2)?
+                    } catch {
+                        TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start + pos + 1u64), kind)
+                    }
+                    .Before(d2)
+                } else {
+                    fail TypeError.new(span, .UndefinedRange)
+                }
+            }
+            .None => {
+                let dt: Datetime = try {
+                    Datetime.parse(body)?
+                } catch {
+                    TypeError { span: es, kind } => fail TypeError.new(es.offset(span.start), kind)
+                }
+                .At(dt)
+            }
+        }
+    }
+
+    Date {
+        value: val,
+        uncertain: is_uncertain,
+        approximate: is_approximate,
+    }
+}
+
+/// Parses an optional era marker (`AD`, `CE`, `BC`, `BCE`) after a legacy `year` number.
+/// Returns `.Some(true)` for AD/CE, `.Some(false)` for BC/BCE, or `.None` if absent.
+priv fn parse_era_marker(src: str, b: [u8], mut dc: DateCursor) -> Option<bool> fails { TypeError } {
+    dc_skip_ws(b, mut dc)
+    let n: u64 = b.len()
+    let start: u64 = dc.pos
+    let rem: view str = src[start..n]
+
+    if rem.starts_with("AD") || rem.starts_with("CE") {
+        dc.pos += 2u64
+        if dc.pos < n && std.text.is_ascii_alnum(b[dc.pos]) {
+            fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+        }
+        return .Some(true)
+    }
+    if rem.starts_with("BC") {
+        dc.pos += 2u64
+        if dc.pos < n && b[dc.pos] == 'E' {
+            dc.pos += 1u64
+        }
+        if dc.pos < n && std.text.is_ascii_alnum(b[dc.pos]) {
+            fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+        }
+        return .Some(false)
+    }
+    .None
+}
+
+/// Parses a legacy BibTeX `year` field (up to 4 digits, optional sign or `AD`/`CE`/`BC`/`BCE`).
+priv fn parse_legacy_year(src: str) -> i32 fails { TypeError } {
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let dc: DateCursor = DateCursor { pos: 0u64 }
+    dc_skip_ws(b, mut dc)
+    let start: u64 = dc.pos
+
+    let has_sign: bool = false
+    let negative: bool = false
+    if dc.pos < n && (b[dc.pos] == '-' || b[dc.pos] == '+') {
+        has_sign = true
+        negative = b[dc.pos] == '-'
+        dc.pos += 1u64
+    }
+    dc_skip_ws(b, mut dc)
+    let (ds, de): (u64, u64) = dc_eat_digits(b, mut dc)
+    let dlen: u64 = de - ds
+    if dlen == 0u64 {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    if dlen > 4u64 {
+        fail TypeError.new(Span.new(start, dc.pos), .WrongNumberOfDigits)
+    }
+
+    let raw_year: i32 = dc_parse_u64_digits(b, ds, de).to_i32()
+    let year: i32 = if negative { -raw_year } else { raw_year }
+
+    match parse_era_marker(src, b, mut dc)? {
+        .Some(positive_era) => {
+            if has_sign {
+                fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+            }
+            if year == 0i32 {
+                fail TypeError.new(Span.new(start, dc.pos), .YearZeroCE)
+            }
+            dc_skip_ws(b, mut dc)
+            if dc.pos < n {
+                fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+            }
+            if positive_era { return year } else { return -year + 1i32 }
+        }
+        .None => {}
+    }
+
+    dc_skip_ws(b, mut dc)
+    if dc.pos < n {
+        fail TypeError.new(Span.new(start, dc.pos), .InvalidFormat)
+    }
+    year
+}
+
+/// Parses a `Date` from legacy `year`, optional `month` (`jan`..`dec`, full name, or `1`..`12`,
+/// optionally followed by an embedded day like `January\u{A0}12th`), and optional `day`.
+pub fn Date.parse_three_fields(
+    year_chunks: [SpannedChunk],
+    month_opt: Option<[SpannedChunk]>,
+    day_opt: Option<[SpannedChunk]>,
+) -> Date fails { TypeError } {
+    let year_span: Span = chunks_span(year_chunks)
+    let year_str: str = format_verbatim(year_chunks)
+    let year: i32 = try {
+        parse_legacy_year(year_str)?
+    } catch {
+        TypeError { span: es, kind } => fail TypeError.new(es.offset(year_span.start), kind)
+    }
+
+    let month_val: Option<u8> = .None
+    let day_val: Option<u8> = .None
+
+    if month_opt is .Some(m_chunks) {
+        let m_str: str = format_verbatim(m_chunks)
+        let mb: [u8] = m_str
+        let mn: u64 = mb.len()
+        let dc: DateCursor = DateCursor { pos: 0u64 }
+        dc_skip_ws(mb, mut dc)
+
+        match dc_parse_unsigned_u8(mb, mut dc, 1u64, 2u64) {
+            .Some(mnum) => {
+                if mnum >= 1u8 && mnum <= 12u8 {
+                    month_val = .Some(mnum)
+                }
+            }
+            .None => {
+                let ws: u64 = dc.pos
+                while dc.pos < mn && std.text.is_ascii_alpha(mb[dc.pos]) {
+                    dc.pos += 1u64
+                }
+                let word: view str = m_str[ws..dc.pos]
+                match month_for_name(word) {
+                    .Some(m) => { month_val = .Some(m) }
+                    .None => {
+                        if month_for_abbr(word) is .Some((_, m)) {
+                            month_val = .Some(m)
+                        }
+                    }
+                }
+            }
+        }
+
+        match day_opt {
+            .Some(d_chunks) => {
+                let d_span: Span = chunks_span(d_chunks)
+                let d_raw: str = format_verbatim(d_chunks)
+                let d_trim: view str = trim_ws_view(d_raw)
+                if d_trim.len() == 0u64 {
+                    fail TypeError.new(d_span, .MissingNumber)
+                }
+                let db: [u8] = d_trim
+                let ddc: DateCursor = DateCursor { pos: 0u64 }
+                let day_n: u8 = match dc_parse_unsigned_u8(db, mut ddc, 1u64, 2u64) {
+                    .Some(v) => {
+                        if ddc.pos < db.len() {
+                            fail TypeError.new(d_span, .InvalidNumber)
+                        }
+                        v
+                    }
+                    .None => fail TypeError.new(d_span, .InvalidNumber),
+                }
+                if day_n < 1u8 || day_n > 31u8 {
+                    fail TypeError.new(d_span, .DayOutOfRange)
+                }
+                day_val = .Some(day_n)
+            }
+            .None => {
+                // Attempt to read an embedded day in `month` (e.g. `January\u{A0}12th`, `jul~4`, `January 12`).
+                while dc.pos < mn && std.text.is_ascii_space(mb[dc.pos]) {
+                    dc.pos += 1u64
+                }
+                let expecting_day: bool = false
+                while dc.pos < mn {
+                    if mb[dc.pos] == '-' {
+                        expecting_day = true
+                        dc.pos += 1u64
+                    } else if dc.pos + 1u64 < mn && mb[dc.pos] == 0xc2u8 && mb[dc.pos + 1u8.to_u64()] == 0xa0u8 {
+                        // UTF-8 NBSP (U+00A0)
+                        expecting_day = true
+                        dc.pos += 2u64
+                    } else {
+                        break
+                    }
+                }
+                let day_start: u64 = dc.pos
+                let (ds, de): (u64, u64) = dc_eat_digits(mb, mut dc)
+                if de == ds {
+                    if expecting_day {
+                        fail TypeError.new(Span.new(day_start, dc.pos), .MissingNumber)
+                    }
+                } else {
+                    let parsed_day: u64 = dc_parse_u64_digits(mb, ds, de)
+                    if parsed_day < 1u64 || parsed_day > 31u64 {
+                        fail TypeError.new(Span.new(day_start, dc.pos), .DayOutOfRange)
+                    }
+                    day_val = .Some(parsed_day.to_u8())
+                }
+            }
+        }
+    } else if day_opt is .Some(d_chunks) {
+        let d_span: Span = chunks_span(d_chunks)
+        let d_raw: str = format_verbatim(d_chunks)
+        let d_trim: view str = trim_ws_view(d_raw)
+        if d_trim.len() == 0u64 {
+            fail TypeError.new(d_span, .MissingNumber)
+        }
+    }
+
+    Date {
+        value: .At(Datetime { year, month: month_val, day: day_val, time: .None }),
+        uncertain: false,
+        approximate: false,
+    }
+}

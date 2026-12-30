@@ -1,0 +1,540 @@
+/// Bibliography operations, crossref/xdata inheritance, Entry.verify, all EntryTypes,
+/// BibLaTeX/BibTeX roundtrip serialization, and RFC 8259 CSL-JSON validation tests.
+namespace biblatex
+
+test "upstream cross.bib: xdata chains, crossref inheritance, ids aliases, and verify" {
+    let src: str = r#"
+@XData{macmillan:name,
+    publisher = {Macmillan},
+}
+
+@XData{macmillan:place,
+    location = {New York and London},
+}
+
+@XData{macmillan,
+    xdata = {macmillan:name,macmillan:place}
+}
+
+@Book{recursive,
+    author = {Wemheuer, Moritz},
+    title = {Recursive shennenigans and other important stuff},
+    date = {2016-04-03},
+    xdata = {macmillan},
+}
+
+@periodical{polecon,
+    title = {Journal of Political Economy},
+    date = {2007-12},
+    volume = {115},
+    number = {6},
+    editor = {Uhlig, Harald and Heckman, James J. and Kamencia, Emir},
+}
+
+@article{arrgh,
+    title = {An-arrgh-chy: The Law and Economics of Pirate Organization},
+    author = {Leeson, Peter T.},
+    crossref = {polecon}
+}
+
+@www{issue201,
+    title = {Use of ids field creates unstable references},
+    author = {{cfr42}},
+    url = {https://github.com/plk/biblatex/issues/201},
+    date = {2014-02-02/2014-02-07},
+    ids = {unstable, github}
+}
+
+@misc{cannonfodder,
+    title = {An Insight into Bibliographical Distress},
+    author = {Aldrin, Buzz}
+}
+
+@thesis{haug2019,
+    title = {Batch Localization Algorithm for Floating Wireless Sensor Networks},
+    author = {Haug, Martin},
+    type = {Bachelor's Thesis},
+    institution = {Technische Universit\"{a}t Berlin},
+    date = {2019-10},
+}
+
+@mvproceedings{ill-defined,
+    maintitle = {Journal of Ill-Definedness},
+    author = {In a Basement, actually, Dude},
+    month = oct,
+    chapter = {5},
+    volumes = {20},
+    gender = {attack helicopter}
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    assert bib.len() == 10u64
+
+    // Multi-hop xdata resolution
+    let rec: view Entry = bib.get("recursive") ?? Entry.new("", .Misc)
+    let pubs: Vec<Vec<SpannedChunk>> = rec.publisher()?
+    assert pubs.len() == 1u64
+    assert format_verbatim(pubs[0u64]) == "Macmillan"
+    assert rec.get_text("location") == .Some("New York and London")
+    assert !rec.contains("xdata")
+
+    // Periodical -> Article crossref inheritance (title -> journaltitle, volume, number, editor, date)
+    let arrgh: view Entry = bib.get("arrgh") ?? Entry.new("", .Misc)
+    assert arrgh.parents() == ["polecon"]
+    assert arrgh.entry_type == .Article
+    assert arrgh.get_text("journaltitle") == .Some("Journal of Political Economy")
+    assert arrgh.get_text("number") == .Some("6")
+    let vol: Permissive<i64> = arrgh.volume()?
+    assert vol == .Typed(115i64)
+    let eds: Vec<(PersonList, EditorType)> = arrgh.editors()
+    assert eds.len() == 1u64
+    assert eds[0u64].0.people[0u64].name == "Uhlig"
+    assert arrgh.verify().is_ok()
+
+    // ids alias + manual alias + remove
+    assert bib.get_cloned("issue201") == bib.get_cloned("github")
+    assert bib.get_cloned("issue201") == bib.get_cloned("unstable")
+    bib.alias("issue201", "alt_ref")
+    assert bib.get_cloned("alt_ref") == bib.get_cloned("issue201")
+    let removed_opt: Option<Entry> = bib.remove("alt_ref")
+    assert removed_opt.is_some()
+    assert !bib.contains("issue201")
+    assert !bib.contains("github")
+    assert bib.get("cannonfodder").is_some()
+
+    // BibLaTeX vs BibTeX field/type conversion on haug2019
+    let haug: view Entry = bib.get("haug2019") ?? Entry.new("", .Misc)
+    assert haug.verify().is_ok()
+    let bltx: str = haug.to_biblatex_string()
+    assert bltx.contains("@thesis{haug2019,")
+    assert bltx.contains("institution = {Technische Universität Berlin},")
+
+    let btex: str = haug.to_bibtex_string()
+    assert btex.contains("@phdthesis{haug2019,")
+    assert btex.contains("school = {Technische Universit\\\"{a}t Berlin},")
+    assert btex.contains("year = {2019},")
+    assert btex.contains("month = {10},")
+    assert !btex.contains("institution =")
+    assert !btex.contains("date =")
+    assert std.text.is_ascii(btex)
+
+    // Entry.verify() on ill-defined mvproceedings
+    let ill: view Entry = bib.get("ill-defined") ?? Entry.new("", .Misc)
+    let rep: Report = ill.verify()
+    assert !rep.is_ok()
+    assert rep.missing.contains("title")
+    assert rep.missing.contains("year")
+    assert rep.missing.contains("editor")
+    assert rep.superfluous.contains("maintitle")
+    assert rep.superfluous.contains("author")
+    assert rep.superfluous.contains("chapter")
+    assert rep.malformed.len() == 1u64
+    assert rep.malformed[0u64].field == "gender"
+}
+
+test "crossref and xdata cycle detection (self-referential and indirect)" {
+    let self_ref: str = "@incollection{Hartman2022, crossref = {Hartman2022}}"
+    let err1: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(self_ref)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err1 == .Some(.CircularReference("Hartman2022"))
+
+    let indirect: str = "@incollection{a, crossref = {b}}\n@collection{b, crossref = {a}}"
+    let err2: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(indirect)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err2 == .Some(.CircularReference("a"))
+
+    let xdata_cycle: str = "@xdata{x1, xdata = {x2}}\n@xdata{x2, xdata = {x1}}"
+    let err3: Option<ParseErrorKind> = try {
+        let _ = Bibliography.parse(xdata_cycle)?
+        .None
+    } catch {
+        ParseError { kind, .. } => .Some(kind)
+    }
+    assert err3 == .Some(.CircularReference("x1"))
+}
+
+test "all standard BibTeX and BibLaTeX EntryTypes plus aliases" {
+    let cases: [(str, EntryType); 36] = [
+        ("article", .Article),
+        ("BOOK", .Book),
+        ("booklet", .Booklet),
+        ("inbook", .InBook),
+        ("incollection", .InCollection),
+        ("inproceedings", .InProceedings),
+        ("conference", .InProceedings),
+        ("manual", .Manual),
+        ("mastersthesis", .MastersThesis),
+        ("phdthesis", .PhdThesis),
+        ("misc", .Misc),
+        ("proceedings", .Proceedings),
+        ("techreport", .TechReport),
+        ("unpublished", .Unpublished),
+        ("mvbook", .MvBook),
+        ("bookinbook", .BookInBook),
+        ("suppbook", .SuppBook),
+        ("periodical", .Periodical),
+        ("suppperiodical", .SuppPeriodical),
+        ("collection", .Collection),
+        ("mvcollection", .MvCollection),
+        ("suppcollection", .SuppCollection),
+        ("reference", .Reference),
+        ("mvreference", .MvReference),
+        ("inreference", .InReference),
+        ("mvproceedings", .MvProceedings),
+        ("report", .Report),
+        ("patent", .Patent),
+        ("thesis", .Thesis),
+        ("online", .Online),
+        ("electronic", .Online),
+        ("www", .Online),
+        ("software", .Software),
+        ("dataset", .Dataset),
+        ("set", .Set),
+        ("xdata", .XData),
+    ]
+    for c in cases {
+        let parsed: EntryType = EntryType.parse(c.0)
+        assert parsed == c.1
+    }
+    assert EntryType.parse("CustomType") == .Unknown("customtype")
+}
+
+test "roundtrip parse -> to_biblatex_string -> parse and parse -> to_bibtex_string -> parse" {
+    let src: str = r#"
+@preamble{"\newcommand{\noopsort}[1]{}"}
+@article{rt2026,
+  author = {Jo\~{a}o da Silva and M\"{u}ller, S\o{}ren},
+  title = {Explicit homotopy limits of $\mathrm{dg}$-categories and {DNA} folding},
+  journaltitle = {Revista de Computa\c{c}\~{a}o},
+  date = {2026-04-15},
+  volume = {12},
+  pages = {10--25, 30},
+  doi = {10.1000/xyz--123},
+  url = {https://example.com/~user/a--b},
+}
+"#
+    let bib1: Bibliography = Bibliography.parse(src)?
+    let out_biblatex: str = bib1.to_biblatex_string()
+    assert out_biblatex.contains("$\\mathrm{dg}$")
+    assert out_biblatex.contains("{DNA}")
+    assert out_biblatex.contains("Revista de Computação")
+
+    let bib2: Bibliography = Bibliography.parse(out_biblatex)?
+    assert bib2.len() == 1u64
+    assert bib2.preamble == bib1.preamble
+    let e1: view Entry = bib1.get("rt2026") ?? Entry.new("", .Misc)
+    let e2: view Entry = bib2.get("rt2026") ?? Entry.new("", .Misc)
+    assert e2.get_text("title") == e1.get_text("title")
+    assert e2.get_sentence("title") == e1.get_sentence("title")
+    assert e2.get_text("journaltitle") == e1.get_text("journaltitle")
+    assert e2.get_text("doi") == .Some("10.1000/xyz--123")
+    assert e2.get_text("url") == .Some("https://example.com/~user/a--b")
+
+    // Classic ASCII BibTeX roundtrip (all non-ASCII escaped to LaTeX, re-parses back to identical Unicode)
+    let out_bibtex: str = bib1.to_bibtex_string()
+    assert std.text.is_ascii(out_bibtex)
+    let bib3: Bibliography = Bibliography.parse(out_bibtex)?
+    let e3: view Entry = bib3.get("rt2026") ?? Entry.new("", .Misc)
+    assert e3.get_text("journal") == .Some("Revista de Computação")
+    let a1: PersonList = e1.author()?
+    let a3: PersonList = e3.author()?
+    assert a3 == a1
+    let d1: Permissive<Date> = e1.date()?
+    let d3: Permissive<Date> = e3.date()?
+    assert d3 == d1
+}
+
+test "CSL-JSON export validated with std.json.decode" {
+    let src: str = """
+@article{knuth1984,
+  author = {Donald E. Knuth and {World Health Organization}},
+  title = {Literate {Programming}},
+  subtitle = {A Practical Guide},
+  journaltitle = {The Computer Journal},
+  date = {1984-05-01},
+  volume = {27},
+  number = {2},
+  pages = {97--111},
+  doi = {10.1093/comjnl/27.2.97},
+  url = {https://academic.oup.com/comjnl/article/27/2/97/343244},
+  issn = {0010-4620},
+  langid = {brazil},
+  keywords = {literate programming, TeX},
+  abstract = {We describe a methodology for structured documentation.},
+}
+@inproceedings{snap2019,
+  author = {Marty, Michael and de Kruijf, Marc and Mudd, Jr., Harcourt},
+  title = {Snap: a Microkernel Approach},
+  booktitle = {SOSP 2019},
+  year = 2019,
+  pages = {399--413},
+  publisher = {{ACM}},
+  location = {Huntsville, ON},
+}
+"""
+    let bib: Bibliography = Bibliography.parse(src)?
+    let csl: str = bib.to_csl_json()
+    let decoded: std.json.Value = std.json.decode<std.json.Value>(csl)?
+
+    // Validate top-level array of 2 CSL items
+    assert decoded is .List(_)
+    if decoded is .List(items) {
+        assert items.len() == 2u64
+        let item0: view std.json.Value = items[0u64]
+        assert item0.get_view("id") == .Some(.Str("knuth1984"))
+        assert item0.get_view("type") == .Some(.Str("article-journal"))
+        assert item0.get_view("title") == .Some(.Str("Literate Programming: A Practical Guide"))
+        assert item0.get_view("container-title") == .Some(.Str("The Computer Journal"))
+        assert item0.get_view("volume") == .Some(.Str("27"))
+        assert item0.get_view("issue") == .Some(.Str("2"))
+        assert item0.get_view("page") == .Some(.Str("97-111"))
+        assert item0.get_view("DOI") == .Some(.Str("10.1093/comjnl/27.2.97"))
+        assert item0.get_view("language") == .Some(.Str("pt-BR"))
+
+        // Author array: Knuth (family/given) + WHO (literal)
+        if item0.get_view("author") is .Some(.List(auths)) {
+            assert auths.len() == 2u64
+            assert auths[0u64].get_view("family") == .Some(.Str("Knuth"))
+            assert auths[0u64].get_view("given") == .Some(.Str("Donald E."))
+            assert auths[1u64].get_view("literal") == .Some(.Str("World Health Organization"))
+        } else {
+            assert false
+        }
+
+        // Issued date-parts: [[1984, 5, 1]]
+        if item0.get_view("issued") is .Some(issued) {
+            if issued.get_view("date-parts") is .Some(.List(parts)) {
+                assert parts.len() == 1u64
+                if parts[0u64] is .List(ymd) {
+                    assert ymd.len() == 3u64
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        let item1: view std.json.Value = items[1u64]
+        assert item1.get_view("type") == .Some(.Str("paper-conference"))
+        if item1.get_view("author") is .Some(.List(auths1)) {
+            assert auths1.len() == 3u64
+            assert auths1[1u64].get_view("non-dropping-particle") == .Some(.Str("de"))
+            assert auths1[1u64].get_view("family") == .Some(.Str("Kruijf"))
+            assert auths1[2u64].get_view("suffix") == .Some(.Str("Jr."))
+        } else {
+            assert false
+        }
+    }
+
+    // Pretty-printed CSL-JSON also decodes identically
+    let pretty: str = bib.to_csl_json_pretty()
+    let decoded_pretty: std.json.Value = std.json.decode<std.json.Value>(pretty)?
+    assert decoded_pretty == decoded
+}
+
+test "bibliography insert overwrite, remove, and SecureMap scaling (64 entries)" {
+    let bib: Bibliography = Bibliography.new()
+    for i in 0u64..64u64 {
+        let e: Entry = Entry.new("ref_${i}", .Article)
+        e.set_text("title", "Paper Number ${i}")
+        e.set_text("year", "${2000u64 + (i % 26u64)}")
+        let prev: Option<Entry> = bib.insert(move e)
+        assert prev.is_none()
+    }
+    assert bib.len() == 64u64
+    assert bib.get("ref_42").is_some()
+
+    // Overwrite existing entry
+    let updated: Entry = Entry.new("ref_42", .Book)
+    updated.set_text("title", "Updated Book 42")
+    let old: Option<Entry> = bib.insert(move updated)
+    assert old.is_some()
+    assert bib.len() == 64u64
+    let e42: view Entry = bib.get("ref_42") ?? Entry.new("", .Misc)
+    assert e42.entry_type == .Book
+    assert e42.get_text("title") == .Some("Updated Book 42")
+
+    // Remove entry in middle and confirm later indices shifted properly
+    let rem: Option<Entry> = bib.remove("ref_10")
+    assert rem.is_some()
+    assert bib.len() == 63u64
+    assert !bib.contains("ref_10")
+    let e63: view Entry = bib.get("ref_63") ?? Entry.new("", .Misc)
+    assert e63.get_text("title") == .Some("Paper Number 63")
+}
+
+test "upstream rass.bib & gral.bib real fixtures (10 authors + and others, math, unicode en-dash, verify)" {
+    let src: str = r#"
+@inproceedings{snap,
+    title = {Snap: a Microkernel Approach to Host Networking},
+    author = {Marty, Michael and de Kruijf, Marc and Adriaens, Jacob and Alfeld, Christopher and Bauer, Sean and Contavalli, Carlo and Dalton, Michael and Dukkipati, Nandita and Evans, William C and Gribble, Steve and others},
+    booktitle = {Proceedings of the 27th ACM Symposium on Operating Systems Principles},
+    pages = {399--413},
+    year = {2019}
+}
+
+@inproceedings{shinjuku,
+    author = {Kostis Kaffes and Timothy Chong and Jack Tigar Humphries and Adam Belay and David Mazi{\`e}res and Christos Kozyrakis},
+    title = {Shinjuku: Preemptive Scheduling for $\mu$second-scale Tail Latency},
+    booktitle = {16th {USENIX} Symposium on Networked Systems Design and Implementation ({NSDI} 19)},
+    year = {2019},
+    isbn = {978-1-931971-49-2},
+    address = {Boston, MA},
+    pages = {345--360},
+    url = {https://www.usenix.org/conference/nsdi19/presentation/kaffes},
+    publisher = {{USENIX} Association},
+    month = feb,
+}
+
+@inproceedings{zygos,
+    author = {Prekas, George and Kogias, Marios and Bugnion, Edouard},
+    title = {ZygOS: Achieving Low Tail Latency for Microsecond-Scale Networked Tasks},
+    year = {2017},
+    booktitle = {SOSP '17},
+    pages = {325–341},
+}
+
+@inproceedings{lin_sida:_2007,
+    location = {Piscataway, {NJ}, {USA}},
+    title = {{SIDA}: Self-organized {ID} Assignment in Wireless Sensor Networks},
+    pages = {1--8},
+    booktitle = {2007 {IEEE} International Conference on Mobile Adhoc and Sensor Systems},
+    publisher = {{IEEE}},
+    author = {Lin, J. and Liu, Y. and Ni, L. M.},
+    year = {2007}
+}
+
+@inproceedings{patwari_relative_2001,
+    location = {Piscataway, {NJ}, {USA}},
+    title = {Relative location in wireless networks},
+    volume = {2},
+    pages = {1149--1153 vol.2},
+    booktitle = {{IEEE} {VTS} 53rd Vehicular Technology Conference},
+    publisher = {{IEEE}},
+    author = {Patwari, N. and O'Dea, R. J. and {Yanwei Wang}},
+    year = {2001}
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    assert bib.len() == 5u64
+
+    let snap: view Entry = bib.get("snap") ?? Entry.new("", .Misc)
+    let snap_auth: PersonList = snap.author()?
+    assert snap_auth.has_and_others()
+    assert snap_auth.len() == 10u64
+    assert snap_auth.people[9u64].name == "Gribble"
+    assert snap_auth.people[1u64].prefix == "de"
+    assert snap_auth.people[1u64].name == "Kruijf"
+
+    let shin: view Entry = bib.get("shinjuku") ?? Entry.new("", .Misc)
+    let shin_auth: PersonList = shin.author()?
+    assert shin_auth.len() == 6u64
+    assert shin_auth.people[4u64].name == "Mazières"
+    assert shin.get_text("title") == .Some(r#"Shinjuku: Preemptive Scheduling for $\mu$second-scale Tail Latency"#)
+    assert shin.get_sentence("booktitle") == .Some("16th USENIX symposium on networked systems design and implementation (NSDI 19)")
+
+    let zygos: view Entry = bib.get("zygos") ?? Entry.new("", .Misc)
+    let zpages: Permissive<PageRanges> = zygos.pages()?
+    assert zpages == .Typed(PageRanges { ranges: [PageRange.new(325u32, 341u32)] })
+
+    let lin: view Entry = bib.get("lin_sida:_2007") ?? Entry.new("", .Misc)
+    assert lin.verify().is_ok()
+
+    let pat: view Entry = bib.get("patwari_relative_2001") ?? Entry.new("", .Misc)
+    let pat_auth: PersonList = pat.author()?
+    assert pat_auth.len() == 3u64
+    assert pat_auth.people[2u64].name == "Yanwei Wang"
+    assert pat_auth.people[2u64].given_name == ""
+    let pat_pages: Permissive<PageRanges> = pat.pages()?
+    assert pat_pages is .Chunks(_)
+}
+
+test "upstream libra.bib verbatim serialization & exact Zotero file path escaping" {
+    let src: str = r#"
+@online{finextraFedGovernorChallenges2019,
+  title = {Fed {Governor} Challenges {Facebook}'s {Libra} Project},
+  author = {FinExtra},
+  date = {2019-12-18},
+  url = {https://www.finextra.com/newsarticle/34986/fed-governor-challenges-facebooks-libra-project},
+  urldate = {2020-08-22},
+  file = {C\:\\Users\\mhaug\\Zotero\\storage\\VY9LAKFE\\fed-governor-challenges-facebooks-libra-project.html}
+}
+"#
+    let bib: Bibliography = Bibliography.parse(src)?
+    let e: view Entry = bib.get("finextraFedGovernorChallenges2019") ?? Entry.new("", .Misc)
+    assert e.file()? == "C:\\Users\\mhaug\\Zotero\\storage\\VY9LAKFE\\fed-governor-challenges-facebooks-libra-project.html"
+    assert e.to_biblatex_string() == "@online{finextraFedGovernorChallenges2019,\nauthor = {FinExtra},\ndate = {2019-12-18},\nfile = {C:\\\\Users\\\\mhaug\\\\Zotero\\\\storage\\\\VY9LAKFE\\\\fed-governor-challenges-facebooks-libra-project.html},\ntitle = {Fed {Governor} Challenges {Facebook}'s {Libra} Project},\nurl = {https://www.finextra.com/newsarticle/34986/fed-governor-challenges-facebooks-libra-project},\nurldate = {2020-08-22},\n}"
+}
+
+test "upstream incorrect_data.bib and empty date fields" {
+    let empty_d: str = "@article{test, year = 2000, day = {}, month = {}}"
+    let bib_e: Bibliography = Bibliography.parse(empty_d)?
+    let te: view Entry = bib_e.get("test") ?? Entry.new("", .Misc)
+    let d_err: Option<TypeErrorKind> = try {
+        let _ = te.date()?
+        .None
+    } catch {
+        RetrievalError.TypeError(e) => .Some(e.kind),
+        RetrievalError.Missing(_) => .None,
+    }
+    assert d_err == .Some(.MissingNumber)
+
+    let bad_data: str = r#"
+@article{rashid2016,
+  title = {Survey},
+  date = {19XXX-XX-XX},
+  pagination = {printed},
+}
+@inproceedings{coniglio,
+  author = {Marcelo Coniglio and Mar{\'i}a I. Corbal{\'{a}}n},
+  title = {Sequent Calculi},
+  pages = {125--a},
+  date = {2012-13},
+}
+"#
+    let bib_b: Bibliography = Bibliography.parse(bad_data)?
+    let r: view Entry = bib_b.get("rashid2016") ?? Entry.new("", .Misc)
+    let pag_err: Option<TypeErrorKind> = try {
+        let _ = r.pagination()?
+        .None
+    } catch {
+        RetrievalError.TypeError(e) => .Some(e.kind),
+        RetrievalError.Missing(_) => .None,
+    }
+    assert pag_err == .Some(.UnknownPagination)
+
+    let c: view Entry = bib_b.get("coniglio") ?? Entry.new("", .Misc)
+    let c_auth: PersonList = c.author()?
+    assert c_auth.people[1u64].given_name == "María I."
+    assert c_auth.people[1u64].name == "Corbalán"
+    assert c.date()? is .Chunks(_)
+    assert c.pages()? is .Chunks(_)
+}
+
+test "synthesized Entry construction, setters, removal, and field_names" {
+    let e: Entry = Entry.new("Test123", .Article)
+    let p: Person = Person.new("Monroe", "Brian Albert")
+    e.set_author(PersonList.new([p.clone()], false))
+    e.set_text("title", "Synthesized Paper")
+    e.set_date(.Typed(Date {
+        value: .At(Datetime { year: 2026i32, month: .Some(12u8), day: .Some(30u8), time: .None }),
+        uncertain: false,
+        approximate: false,
+    }))
+    assert e.author()? == PersonList.new([p], false)
+    assert e.field_names().len() == 3u64
+    let removed: Option<Vec<SpannedChunk>> = e.remove("title")
+    assert removed.is_some()
+    assert !e.contains("title")
+}

@@ -380,9 +380,403 @@ pub fn parse_person(chunks: [SpannedChunk]) -> Person {
     }
 }
 
+/// Fast byte-slice Form 1 parser (`First von Last`) over a single plain `Normal` string.
+/// Produces exact byte slices with zero intermediate `Vec<ChunkChar>` or char-by-char builds.
+@overflow(wrap)
+priv fn parse_person_unified_str(ps: str) -> Person {
+    let pb: [u8] = ps
+    let pn: u64 = pb.len()
+    if pn == 0u64 {
+        return Person { name: "", given_name: "", prefix: "", suffix: "" }
+    }
+    let word_start: bool = true
+    let capital: bool = false
+    let seen_lowercase: bool = false
+    let seen_uppercase: bool = false
+    let seen_uppercase2: bool = false
+    let has_cap_word_end: bool = false
+    let cap_new_start_b: u64 = 0u64
+    let cap_word_end_b: u64 = 0u64
+    let cap_word_end_next_b: u64 = 0u64
+    let last_word_start_b: u64 = 0u64
+    let last_lowercase_start_b: u64 = 0u64
+    let first_end_b: u64 = 0u64
+    let first_is_lower: bool = false
+
+    let i: u64 = 0u64
+    while i < pn {
+        let b: u8 = pb[i]
+        if !word_start {
+            // Fast scan inside a word: skip all non-whitespace bytes without Unicode case lookups!
+            // UTF-8 Unicode whitespace can only start with <= 0x20, 0xc2, 0xe1, 0xe2, or 0xe3.
+            let word_end: u64 = i
+            while word_end < pn {
+                let wb: u8 = pb[word_end]
+                if wb <= 0x20u8 || wb == 0xc2u8 || wb == 0xe1u8 || wb == 0xe2u8 || wb == 0xe3u8 {
+                    if wb < 0x80u8 {
+                        if wb == 0x20u8 || (wb - 0x09u8) <= 4u8 {
+                            break
+                        }
+                        word_end += 1u64
+                    } else {
+                        let wd: std.text.Decoded = std.text.decode_char(ps, word_end)
+                        if is_unicode_ws(wd.c) {
+                            break
+                        }
+                        word_end += wd.len
+                    }
+                } else {
+                    word_end += 1u64
+                }
+            }
+            if capital && !seen_lowercase && word_end > i {
+                has_cap_word_end = true
+                cap_word_end_b = word_end - 1u64
+                cap_word_end_next_b = word_end
+            }
+            if word_end < pn {
+                word_start = true
+                let wb: u8 = pb[word_end]
+                i = if wb < 0x80u8 { word_end + 1u64 } else { word_end + std.text.scalar_len(wb) }
+            } else {
+                i = pn
+            }
+            continue
+        }
+        let is_ws: bool = false
+        let is_up: bool = false
+        let is_lo: bool = false
+        let next_i: u64 = i + 1u64
+        if b < 0x80u8 {
+            is_ws = b == 0x20u8 || (b - 0x09u8) <= 4u8
+            is_up = (b - 65u8) <= 25u8
+            if i == 0u64 {
+                is_lo = (b - 97u8) <= 25u8
+            }
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(ps, i)
+            next_i = i + d.len
+            is_ws = is_unicode_ws(d.c)
+            is_up = is_unicode_upper(d.c)
+            if i == 0u64 {
+                is_lo = is_unicode_lower(d.c)
+            }
+        }
+        if i == 0u64 {
+            first_end_b = next_i
+            first_is_lower = is_lo
+        }
+        if is_ws {
+            word_start = true
+            i = next_i
+            continue
+        }
+        last_word_start_b = i
+        if is_up {
+            seen_uppercase = true
+            if seen_lowercase && last_lowercase_start_b >= cap_new_start_b {
+                seen_uppercase2 = true
+                cap_new_start_b = i
+            }
+            capital = true
+        } else {
+            last_lowercase_start_b = i
+            seen_lowercase = true
+            capital = false
+        }
+        if capital && !seen_lowercase {
+            has_cap_word_end = true
+            cap_word_end_b = i
+            cap_word_end_next_b = next_i
+        }
+        word_start = false
+        i = next_i
+    }
+
+    let given_end_b: u64 = if !seen_lowercase {
+        last_word_start_b
+    } else if seen_uppercase {
+        if has_cap_word_end {
+            cap_word_end_next_b
+        } else if !first_is_lower {
+            first_end_b
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+
+    let prefix_end_b: u64 = if !seen_uppercase2 {
+        last_word_start_b
+    } else if (cap_new_start_b > cap_word_end_b) || (last_word_start_b == last_lowercase_start_b) {
+        cap_new_start_b
+    } else {
+        0u64
+    }
+
+    let name_start_b: u64 = if prefix_end_b > given_end_b { prefix_end_b } else { given_end_b }
+    let given_out: str = if given_end_b > 0u64 {
+        trim_end_view(ps[0u64..given_end_b]).to_owned()
+    } else {
+        ""
+    }
+    let prefix_out: str = if prefix_end_b > given_end_b {
+        trim_ws_view(ps[given_end_b..prefix_end_b]).to_owned()
+    } else {
+        ""
+    }
+    let (name_v, _): (view str, u64) = trim_start_with_diff(ps[name_start_b..pn])
+
+    Person {
+        name: name_v.to_owned(),
+        given_name: given_out,
+        prefix: prefix_out,
+        suffix: "",
+    }
+}
+
+/// Fast byte-slice Form 2 parser (`von Last, First`) over two plain `Normal` strings.
+@overflow(wrap)
+priv fn parse_person_single_comma_str(s1: view str, s2: view str) -> Person {
+    if s2.len() == 0u64 {
+        let b1: [u8] = s1
+        let flen: u64 = b1.len()
+        let last_space: u64 = match std.bytes.rfind_byte(b1, 32u8) {
+            .Some(idx) => idx,
+            .None => 0u64,
+        }
+        let pref: view str = trim_end_view(s1[0u64..last_space])
+        let (last_v, _): (view str, u64) = trim_start_with_diff(s1[last_space..flen])
+        return Person { name: last_v.to_owned(), given_name: "", prefix: pref.to_owned(), suffix: "" }
+    }
+
+    let b1: [u8] = s1
+    let n: u64 = b1.len()
+
+    // Fast path: single-word surname (no whitespace anywhere in `s1`, e.g. "Böhm", "Müller", "Smith").
+    // Regardless of case, a single word before the comma always has `prefix = ""` and `name = s1`.
+    let has_ws: bool = false
+    let scan_i: u64 = 0u64
+    while scan_i < n {
+        let sb: u8 = b1[scan_i]
+        if sb <= 0x20u8 || sb == 0xc2u8 || sb == 0xe1u8 || sb == 0xe2u8 || sb == 0xe3u8 {
+            if sb < 0x80u8 {
+                if sb == 0x20u8 || (sb - 0x09u8) <= 4u8 {
+                    has_ws = true
+                    break
+                }
+                scan_i += 1u64
+            } else {
+                let sd: std.text.Decoded = std.text.decode_char(s1, scan_i)
+                if is_unicode_ws(sd.c) {
+                    has_ws = true
+                    break
+                }
+                scan_i += sd.len
+            }
+        } else {
+            scan_i += 1u64
+        }
+    }
+    if !has_ws {
+        return Person {
+            name: s1.to_owned(),
+            given_name: s2.to_owned(),
+            prefix: "",
+            suffix: "",
+        }
+    }
+
+    let word_start: bool = true
+    let has_lower_end: bool = false
+    let last_lower_end_next_b: u64 = 0u64
+    let is_lowercase: bool = false
+    let last_word_start_b: u64 = 0u64
+    let has_seen_upper: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = b1[i]
+        if !word_start {
+            let word_end: u64 = i
+            while word_end < n {
+                let wb: u8 = b1[word_end]
+                if wb <= 0x20u8 || wb == 0xc2u8 || wb == 0xe1u8 || wb == 0xe2u8 || wb == 0xe3u8 {
+                    if wb < 0x80u8 {
+                        if wb == 0x20u8 || (wb - 0x09u8) <= 4u8 {
+                            break
+                        }
+                        word_end += 1u64
+                    } else {
+                        let wd: std.text.Decoded = std.text.decode_char(s1, word_end)
+                        if is_unicode_ws(wd.c) {
+                            break
+                        }
+                        word_end += wd.len
+                    }
+                } else {
+                    word_end += 1u64
+                }
+            }
+            if is_lowercase && word_end > i {
+                has_lower_end = true
+                last_lower_end_next_b = word_end
+            }
+            if word_end < n {
+                word_start = true
+                let wb: u8 = b1[word_end]
+                i = if wb < 0x80u8 { word_end + 1u64 } else { word_end + std.text.scalar_len(wb) }
+            } else {
+                i = n
+            }
+            continue
+        }
+        let is_ws: bool = false
+        let is_lo: bool = false
+        let next_i: u64 = i + 1u64
+        if b < 0x80u8 {
+            is_ws = b == 0x20u8 || (b - 0x09u8) <= 4u8
+            is_lo = (b - 97u8) <= 25u8
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s1, i)
+            next_i = i + d.len
+            is_ws = is_unicode_ws(d.c)
+            is_lo = is_unicode_lower(d.c)
+        }
+        if is_ws {
+            word_start = true
+            i = next_i
+            continue
+        }
+        last_word_start_b = i
+        if is_lo {
+            is_lowercase = true
+            has_lower_end = true
+            last_lower_end_next_b = next_i
+        } else {
+            is_lowercase = false
+            has_seen_upper = true
+        }
+        word_start = false
+        i = next_i
+    }
+
+    let prefix_end_b: u64 = if has_lower_end && has_seen_upper {
+        last_lower_end_next_b
+    } else if !has_seen_upper {
+        last_word_start_b
+    } else {
+        0u64
+    }
+
+    let prefix_out: str = if prefix_end_b > 0u64 {
+        trim_end_view(s1[0u64..prefix_end_b]).to_owned()
+    } else {
+        ""
+    }
+    let (name_v, _): (view str, u64) = trim_start_with_diff(s1[prefix_end_b..n])
+
+    Person {
+        name: name_v.to_owned(),
+        given_name: s2.to_owned(),
+        prefix: prefix_out,
+        suffix: "",
+    }
+}
+
+/// Parses one plain `Normal` person slice using 0-, 1-, or 2-comma BibTeX rules.
+@inline
+@overflow(wrap)
+priv fn parse_person_str(ps: str) -> Person {
+    let pb: [u8] = ps
+    let pn: u64 = pb.len()
+    let c1: u64 = std.bytes.find_byte(pb, 0u64, pn, 44u8)
+    if c1 >= pn {
+        return parse_person_unified_str(ps)
+    }
+    let s1: view str = trim_end_view(ps[0u64..c1])
+    let (after1, _): (view str, u64) = trim_start_with_diff(ps[(c1 + 1u64)..pn])
+    let a1b: [u8] = after1
+    let a1n: u64 = a1b.len()
+    let c2: u64 = std.bytes.find_byte(a1b, 0u64, a1n, 44u8)
+    if c2 >= a1n {
+        return parse_person_single_comma_str(s1, after1)
+    }
+    let s2: view str = trim_end_view(after1[0u64..c2])
+    let (s3, _): (view str, u64) = trim_start_with_diff(after1[(c2 + 1u64)..a1n])
+    let p: Person = parse_person_single_comma_str(s1, s3)
+    p.suffix = s2.to_owned()
+    p
+}
+
+/// Fast byte-slice `PersonList` parser for single `Normal` chunk without `=` (Extended Name Format).
+@overflow(wrap)
+priv fn parse_person_list_single_normal(raw_s: str) -> PersonList {
+    let s: view str = trim_ws_view(raw_s)
+    let sb: [u8] = s
+    let slen: u64 = sb.len()
+    let people: Vec<Person> = Vec.with_capacity<Person>(4u64)
+    let and_others: bool = false
+
+    let seg_start: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < slen {
+        let hit: u64 = std.bytes.find_byte(sb, scan, slen, 97u8) // 'a'
+        if hit + 3u64 >= slen {
+            break
+        }
+        if sb[hit + 1u64] == 110u8 && sb[hit + 2u64] == 100u8 && hit > seg_start {
+            let before_ok: bool = if sb[hit - 1u64] < 0x80u8 {
+                let b: u8 = sb[hit - 1u64]
+                b == 32u8 || (b - 9u8) <= 4u8
+            } else {
+                ends_with_ws(s[seg_start..hit])
+            }
+            let after_ok: bool = if before_ok {
+                let ab: u8 = sb[hit + 3u64]
+                if ab < 0x80u8 {
+                    ab == 32u8 || (ab - 9u8) <= 4u8
+                } else {
+                    starts_with_ws(s[(hit + 3u64)..slen])
+                }
+            } else {
+                false
+            }
+            if after_ok {
+                let seg: view str = trim_ws_view(s[seg_start..hit])
+                people.push(parse_person_str(seg))
+                let next_pos: u64 = hit + 3u64
+                let (_, skipped): (view str, u64) = trim_start_with_diff(s[next_pos..slen])
+                seg_start = next_pos + skipped
+                scan = seg_start
+                continue
+            }
+        }
+        scan = hit + 1u64
+    }
+
+    let last_seg: view str = trim_ws_view(s[seg_start..slen])
+    if people.len() > 0u64 && last_seg == "others" {
+        and_others = true
+    } else {
+        people.push(parse_person_str(last_seg))
+    }
+
+    PersonList { people, and_others }
+}
+
 /// Parses a `PersonList` from a chunk slice, splitting on `and` outside verbatim `{...}` braces
 /// and handling trailing `and others`.
 pub fn parse_person_list(chunks: [SpannedChunk]) -> PersonList {
+    if chunks.len() == 1u64 {
+        if chunks[0u64].v is .Normal(s) {
+            let sb: [u8] = s
+            if std.bytes.find_byte(sb, 0u64, sb.len(), 61u8) == sb.len() {
+                return parse_person_list_single_normal(s)
+            }
+        }
+    }
     let parts: Vec<Vec<SpannedChunk>> = split_token_lists_with_kw(chunks, "and")
     let n: u64 = parts.len()
     let and_others: bool = false

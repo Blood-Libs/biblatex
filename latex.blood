@@ -458,8 +458,59 @@ priv fn apply_diacritic(arg: Option<str>, combine: u32) -> str {
     }
 }
 
+/// Maps a single-byte ASCII LaTeX accent command (`"`, `'`, `` ` ``, `^`, `~`, `=`, `.`,
+/// `u`, `r`, `H`, `v`, `d`, `c`, `k`, `b`, `t`) to its Unicode combining mark, or `0` if none.
+@inline(always)
+priv fn accent_combine_cp(b: u8) -> u32 {
+    match b {
+        0x22u8 => 0x0308u32, // \" diaeresis
+        0x27u8 => 0x0301u32, // \' acute
+        0x60u8 => 0x0300u32, // \` grave
+        0x5eu8 => 0x0302u32, // \^ circumflex
+        0x7eu8 => 0x0303u32, // \~ tilde
+        0x63u8 => 0x0327u32, // \c cedilla
+        0x76u8 => 0x030cu32, // \v caron
+        0x3du8 => 0x0304u32, // \= macron
+        0x2eu8 => 0x0307u32, // \. dot above
+        0x75u8 => 0x0306u32, // \u breve
+        0x72u8 => 0x030au32, // \r ring above
+        0x48u8 => 0x030bu32, // \H double acute
+        0x64u8 => 0x0323u32, // \d dot below
+        0x6bu8 => 0x0328u32, // \k ogonek
+        0x62u8 => 0x0332u32, // \b line below
+        0x74u8 => 0x0361u32, // \t tie
+        _ => 0u32,
+    }
+}
+
 /// Evaluates a LaTeX command and its optional argument into Unicode text.
 pub fn execute_latex_command(cmd: str, arg: Option<str>) -> str {
+    if cmd.len() == 1u64 {
+        let b: u8 = cmd.byte(0u64)
+        let comb: u32 = accent_combine_cp(b)
+        if comb != 0u32 {
+            return apply_diacritic(arg, comb)
+        }
+        return match b {
+            0x2du8 => "",
+            0x2cu8 | 0x3bu8 => " ",
+            0x6fu8 => match arg {
+                .None => "ø",
+                .Some(a) => if a.len() == 0u64 { "ø" } else { apply_diacritic(arg, 0x0338u32) },
+            },
+            0x4fu8 => "Ø",
+            0x6cu8 => "ł",
+            0x4cu8 => "Ł",
+            0x69u8 => "ı",
+            0x6au8 => "ȷ",
+            0x53u8 => "§",
+            0x50u8 => "¶",
+            _ => match arg {
+                .Some(a) => "\\${cmd}{${a}}",
+                .None => "\\${cmd} ",
+            },
+        }
+    }
     match cmd {
         // Brand / TeX logos
         "LaTeX" => "LaTeX",

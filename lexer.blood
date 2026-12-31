@@ -54,47 +54,57 @@ pub struct RawBibliography {
     pub abbreviations: Vec<RawPair>,
 }
 
-/// Whether `b` is an ASCII control byte (`0x00..=0x1F` or `0x7F`).
-@inline
-priv fn is_ascii_control(b: u8) -> bool {
-    b < 0x20u8 || b == 0x7fu8
-}
+/// 256-byte character classification table for O(1) BibTeX lexing:
+/// - bit 0 (1):  ASCII whitespace (` `, `\t`, `\n`, `\f`, `\r`)
+/// - bit 1 (2):  `is_id_continue_byte`
+/// - bit 2 (4):  `is_id_start_byte`
+/// - bit 3 (8):  `is_key_byte(_, '}')`
+/// - bit 4 (16): `is_key_byte(_, ')')`
+priv const LEX_CLASS: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 30u8, 24u8, 24u8, 30u8, 24u8, 30u8, 24u8, 24u8, 8u8, 30u8, 30u8, 0u8, 26u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 26u8, 30u8, 26u8, 24u8, 26u8, 30u8,
+    24u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 24u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 24u8, 30u8, 16u8, 24u8, 0u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+]
+
+/// Exact zero-false-positive SIMD nibble-LUT tables for quoted string delimiters (`"`, `\`, `{`, `}`).
+priv const QUOTED_LO: [u8; 16] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 2u8, 4u8, 0u8, 0u8]
+priv const QUOTED_HI: [u8; 16] = [0u8, 0u8, 1u8, 0u8, 0u8, 2u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 
 /// Whether `b` is allowed inside an entry citation key for a given entry closing delimiter (`}` or `)`).
-@inline
+@inline(always)
 pub fn is_key_byte(b: u8, close_delim: u8) -> bool {
-    b != ',' && b != close_delim && !is_ascii_control(b) && !std.text.is_ascii_space(b)
-}
-
-/// Whether `b` can continue a BibTeX identifier (entry type, field name, macro name).
-@inline
-pub fn is_id_continue_byte(b: u8) -> bool {
-    if b < 0x80u8 {
-        if is_ascii_control(b) || std.text.is_ascii_space(b) {
-            return false
-        }
-        b != '@'
-            && b != '{'
-            && b != '}'
-            && b != '"'
-            && b != '#'
-            && b != '\''
-            && b != '('
-            && b != ')'
-            && b != ','
-            && b != '='
-            && b != '%'
-            && b != '\\'
-            && b != '~'
+    if close_delim == 125u8 {
+        (LEX_CLASS[b.to_u64()] & 8u8) != 0u8
+    } else if close_delim == 41u8 {
+        (LEX_CLASS[b.to_u64()] & 16u8) != 0u8
     } else {
-        true
+        b != ',' && b != close_delim && b >= 0x20u8 && b != 0x7fu8 && (LEX_CLASS[b.to_u64()] & 1u8) == 0u8
     }
 }
 
+/// Whether `b` can continue a BibTeX identifier (entry type, field name, macro name).
+@inline(always)
+pub fn is_id_continue_byte(b: u8) -> bool {
+    (LEX_CLASS[b.to_u64()] & 2u8) != 0u8
+}
+
 /// Whether `b` can start a BibTeX identifier.
-@inline
+@inline(always)
 pub fn is_id_start_byte(b: u8) -> bool {
-    b != ':' && b != '<' && b != '-' && b != '>' && is_id_continue_byte(b)
+    (LEX_CLASS[b.to_u64()] & 4u8) != 0u8
 }
 
 /// Mutable cursor over a valid UTF-8 byte buffer for raw BibTeX lexing.
@@ -105,192 +115,281 @@ priv struct Lexer {
 }
 
 /// Advances past ASCII whitespace bytes.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn skip_ws(src: [u8], mut lex: Lexer) {
     let n: u64 = src.len()
-    while lex.pos < n && std.text.is_ascii_space(src[lex.pos]) {
-        lex.pos += 1u64
+    let p: u64 = lex.pos
+    while p < n && (LEX_CLASS[src[p].to_u64()] & 1u8) != 0u8 {
+        p += 1u64
     }
+    lex.pos = p
 }
 
 /// Skips a `% ...` comment to the next `\n` (without consuming `\n`) if positioned at `%`.
 @inline
+@overflow(wrap)
 priv fn skip_comment(src: [u8], mut lex: Lexer) {
     let n: u64 = src.len()
-    if lex.pos < n && src[lex.pos] == '%' {
-        while lex.pos < n && src[lex.pos] != '\n' {
-            lex.pos += 1u64
-        }
+    if lex.pos < n && src[lex.pos] == 37u8 {
+        lex.pos = std.bytes.find_byte(src, lex.pos + 1u64, n, 10u8)
     }
 }
 
 /// Skips any alternating runs of whitespace and `% ...` comments.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn skip_ws_and_comments(src: [u8], mut lex: Lexer) {
     let n: u64 = src.len()
-    while lex.pos < n {
-        if std.text.is_ascii_space(src[lex.pos]) {
-            lex.pos += 1u64
-        } else if src[lex.pos] == '%' {
-            while lex.pos < n && src[lex.pos] != '\n' {
-                lex.pos += 1u64
-            }
+    let p: u64 = lex.pos
+    while p < n {
+        let b: u8 = src[p]
+        if (LEX_CLASS[b.to_u64()] & 1u8) != 0u8 {
+            p += 1u64
+        } else if b == 37u8 {
+            p = std.bytes.find_byte(src, p + 1u64, n, 10u8)
         } else {
             break
         }
     }
+    lex.pos = p
 }
 
 /// Advances past one UTF-8 scalar starting at `lex.pos`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn advance_scalar(src: [u8], mut lex: Lexer) {
     let n: u64 = src.len()
     if lex.pos < n {
-        let step: u64 = std.text.scalar_len(src[lex.pos])
-        let next: u64 = lex.pos + step
-        lex.pos = if next <= n { next } else { n }
+        let b: u8 = src[lex.pos]
+        if b < 0x80u8 {
+            lex.pos += 1u64
+        } else {
+            let step: u64 = std.text.scalar_len(b)
+            let next: u64 = lex.pos + step
+            lex.pos = if next <= n { next } else { n }
+        }
     }
+}
+
+/// Zero-allocation BibTeX identifier span scanner (valid UTF-8 bytes >= 0x80 all have bit 1 set).
+@inline
+@overflow(wrap)
+priv fn lex_ident_span(src: [u8], mut lex: Lexer) -> Span fails { ParseError } {
+    let n: u64 = src.len()
+    let start: u64 = lex.pos
+    if start >= n || (LEX_CLASS[src[start].to_u64()] & 4u8) == 0u8 {
+        fail ParseError.at_pos(src, start, .Expected(.Identifier))
+    }
+    let p: u64 = start + 1u64
+    while p < n && (LEX_CLASS[src[p].to_u64()] & 2u8) != 0u8 {
+        p += 1u64
+    }
+    lex.pos = p
+    Span.new(start, p)
 }
 
 /// Parses a BibTeX identifier starting at `lex.pos`.
 priv fn lex_ident(src_str: str, src: [u8], mut lex: Lexer) -> (str, Span) fails { ParseError } {
+    let sp: Span = lex_ident_span(src, mut lex)?
+    (src_str[sp.start..sp.end].clone(), sp)
+}
+
+/// Zero-allocation citation entry key span scanner.
+@inline
+@overflow(wrap)
+priv fn lex_key_span(src: [u8], mut lex: Lexer, close_delim: u8) -> Span {
     let n: u64 = src.len()
     let start: u64 = lex.pos
-    if start >= n || !is_id_start_byte(src[start]) {
-        fail ParseError.at_pos(src, start, .Expected(.Identifier))
+    let p: u64 = start
+    let mask: u8 = if close_delim == 125u8 { 8u8 } else { 16u8 }
+    while p < n && (LEX_CLASS[src[p].to_u64()] & mask) != 0u8 {
+        p += 1u64
     }
-    advance_scalar(src, mut lex)
-    while lex.pos < n && is_id_continue_byte(src[lex.pos]) {
-        advance_scalar(src, mut lex)
-    }
-    let end: u64 = lex.pos
-    (src_str[start..end].clone(), Span.new(start, end))
+    lex.pos = p
+    Span.new(start, p)
 }
 
 /// Parses a citation entry key up to `,`, `close_delim`, whitespace, or control char.
 priv fn lex_key(src_str: str, src: [u8], mut lex: Lexer, close_delim: u8) -> (str, Span) {
+    let sp: Span = lex_key_span(src, mut lex, close_delim)
+    (src_str[sp.start..sp.end].clone(), sp)
+}
+
+/// Resumes scanning a `{...}` braced field from `resume_pos` (after `content_start` has already been
+/// verified free of `{`, `}`, `\`), using SIMD `std.bytes.find_byte3`.
+@inline
+@overflow(wrap)
+priv fn lex_braced_span_from(src: [u8], mut lex: Lexer, content_start: u64, resume_pos: u64) -> Span fails { ParseError } {
     let n: u64 = src.len()
-    let start: u64 = lex.pos
-    while lex.pos < n && is_key_byte(src[lex.pos], close_delim) {
-        advance_scalar(src, mut lex)
+    let p: u64 = resume_pos
+    let depth: u64 = 0u64
+
+    while p < n {
+        let hit: u64 = std.bytes.find_byte3(src, p, n, 125u8, 123u8, 92u8)
+        if hit >= n {
+            lex.pos = n
+            fail ParseError.at_pos(src, n, .UnexpectedEof)
+        }
+        let b: u8 = src[hit]
+        if b == 125u8 {
+            p = hit + 1u64
+            if depth == 0u64 {
+                lex.pos = p
+                return Span.new(content_start, hit)
+            }
+            depth -= 1u64
+        } else if b == 123u8 {
+            depth += 1u64
+            if depth > lex.max_depth {
+                lex.pos = hit
+                fail ParseError.at_pos(src, hit, .MaxDepthExceeded)
+            }
+            p = hit + 1u64
+        } else {
+            // Backslash escape: skip `\` and the following UTF-8 scalar.
+            p = hit + 1u64
+            if p < n {
+                let nb: u8 = src[p]
+                if nb < 0x80u8 {
+                    p += 1u64
+                } else {
+                    let step: u64 = std.text.scalar_len(nb)
+                    p = if p + step <= n { p + step } else { n }
+                }
+            }
+        }
     }
-    let end: u64 = lex.pos
-    (src_str[start..end].clone(), Span.new(start, end))
+
+    lex.pos = n
+    fail ParseError.at_pos(src, n, .UnexpectedEof)
+}
+
+/// Zero-allocation SIMD `{...}` braced field span scanner using `std.bytes.find_byte3`.
+@inline
+@overflow(wrap)
+priv fn lex_braced_span(src: [u8], mut lex: Lexer) -> Span fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n || src[lex.pos] != 123u8 {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+    }
+    let start: u64 = lex.pos + 1u64
+    lex_braced_span_from(src, mut lex, start, start)?
 }
 
 /// Parses a `{...}` braced field value with arbitrary nesting up to `lex.max_depth`.
 priv fn lex_braced(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
-    let n: u64 = src.len()
-    if lex.pos >= n || src[lex.pos] != '{' {
-        fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+    let sp: Span = lex_braced_span(src, mut lex)?
+    SpannedRawChunk {
+        v: .Normal(src_str[sp.start..sp.end].clone()),
+        span: sp,
     }
-    lex.pos += 1u64
-    let content_start: u64 = lex.pos
-    let depth: u64 = 0u64
+}
 
-    while lex.pos < n {
-        let b: u8 = src[lex.pos]
-        if b == '{' {
-            depth += 1u64
-            if depth > lex.max_depth {
-                fail ParseError.at_pos(src, lex.pos, .MaxDepthExceeded)
+/// Zero-allocation SIMD `"..."` quoted field span scanner using `std.bytes.find_stop_nibble`.
+@inline
+@overflow(wrap)
+priv fn lex_quoted_span(src: [u8], mut lex: Lexer) -> Span fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n || src[lex.pos] != 34u8 {
+        fail ParseError.at_pos(src, lex.pos, .Expected(.QuotationMark))
+    }
+    let p: u64 = lex.pos + 1u64
+    let content_start: u64 = p
+    let brace_depth: u64 = 0u64
+
+    while p < n {
+        let hit: u64 = std.bytes.find_stop_nibble(src, p, n, QUOTED_LO, QUOTED_HI)
+        if hit >= n {
+            lex.pos = n
+            fail ParseError.at_pos(src, n, .UnexpectedEof)
+        }
+        let b: u8 = src[hit]
+        if b == 34u8 {
+            if brace_depth == 0u64 {
+                lex.pos = hit + 1u64
+                return Span.new(content_start, hit)
             }
-            lex.pos += 1u64
-        } else if b == '}' {
-            let content_end: u64 = lex.pos
-            lex.pos += 1u64
-            if depth == 0u64 {
-                return SpannedRawChunk {
-                    v: .Normal(src_str[content_start..content_end].clone()),
-                    span: Span.new(content_start, content_end),
+            p = hit + 1u64
+        } else if b == 123u8 {
+            brace_depth += 1u64
+            if brace_depth > lex.max_depth {
+                lex.pos = hit
+                fail ParseError.at_pos(src, hit, .MaxDepthExceeded)
+            }
+            p = hit + 1u64
+        } else if b == 125u8 {
+            if brace_depth > 0u64 {
+                brace_depth -= 1u64
+            }
+            p = hit + 1u64
+        } else {
+            // Backslash escape: skip `\` and following UTF-8 scalar.
+            p = hit + 1u64
+            if p < n {
+                let nb: u8 = src[p]
+                if nb < 0x80u8 {
+                    p += 1u64
+                } else {
+                    let step: u64 = std.text.scalar_len(nb)
+                    p = if p + step <= n { p + step } else { n }
                 }
             }
-            depth -= 1u64
-        } else if b == '\\' {
-            lex.pos += 1u64
-            if lex.pos < n {
-                advance_scalar(src, mut lex)
-            }
-        } else {
-            advance_scalar(src, mut lex)
         }
     }
 
-    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    lex.pos = n
+    fail ParseError.at_pos(src, n, .UnexpectedEof)
 }
 
 /// Parses a `"..."` quoted field value. Double quotes inside nested `{...}` braces do NOT
 /// terminate the string (per BibTeX specification, e.g. `"A {\"quoted\"} word"` or `"M{\"u}ller"`).
 priv fn lex_quoted(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
-    let n: u64 = src.len()
-    if lex.pos >= n || src[lex.pos] != '"' {
-        fail ParseError.at_pos(src, lex.pos, .Expected(.QuotationMark))
+    let sp: Span = lex_quoted_span(src, mut lex)?
+    SpannedRawChunk {
+        v: .Normal(src_str[sp.start..sp.end].clone()),
+        span: sp,
     }
-    lex.pos += 1u64
-    let content_start: u64 = lex.pos
-    let brace_depth: u64 = 0u64
+}
 
-    while lex.pos < n {
-        let b: u8 = src[lex.pos]
-        if b == '"' && brace_depth == 0u64 {
-            let content_end: u64 = lex.pos
-            lex.pos += 1u64
-            return SpannedRawChunk {
-                v: .Normal(src_str[content_start..content_end].clone()),
-                span: Span.new(content_start, content_end),
-            }
-        } else if b == '{' {
-            brace_depth += 1u64
-            if brace_depth > lex.max_depth {
-                fail ParseError.at_pos(src, lex.pos, .MaxDepthExceeded)
-            }
-            lex.pos += 1u64
-        } else if b == '}' {
-            if brace_depth > 0u64 {
-                brace_depth -= 1u64
-            }
-            lex.pos += 1u64
-        } else if b == '\\' {
-            lex.pos += 1u64
-            if lex.pos < n {
-                advance_scalar(src, mut lex)
+/// Zero-allocation bare numeric literal span scanner (`2026`, `3.14`).
+@inline
+@overflow(wrap)
+priv fn lex_number_span(src: [u8], mut lex: Lexer) -> Span fails { ParseError } {
+    let n: u64 = src.len()
+    let start: u64 = lex.pos
+    let p: u64 = start
+    let has_dot: bool = false
+
+    while p < n {
+        let b: u8 = src[p]
+        if (b - 48u8) <= 9u8 {
+            p += 1u64
+        } else if b == 46u8 {
+            if !has_dot {
+                has_dot = true
+                p += 1u64
+            } else {
+                lex.pos = p
+                fail ParseError.at_span(src, Span.new(p, p + 1u64), .Unexpected(.DecimalPoint))
             }
         } else {
-            advance_scalar(src, mut lex)
+            lex.pos = p
+            return Span.new(start, p)
         }
     }
 
-    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    lex.pos = n
+    fail ParseError.at_pos(src, n, .UnexpectedEof)
 }
 
 /// Parses a bare numeric literal (`2026`, `3.14`), rejecting multiple decimal points.
 priv fn lex_number(src_str: str, src: [u8], mut lex: Lexer) -> SpannedRawChunk fails { ParseError } {
-    let n: u64 = src.len()
-    let start: u64 = lex.pos
-    let has_dot: bool = false
-
-    while lex.pos < n {
-        let b: u8 = src[lex.pos]
-        if std.text.is_ascii_digit(b) {
-            lex.pos += 1u64
-        } else if b == '.' {
-            if !has_dot {
-                has_dot = true
-                lex.pos += 1u64
-            } else {
-                let dot_pos: u64 = lex.pos
-                fail ParseError.at_span(src, Span.new(dot_pos, dot_pos + 1u64), .Unexpected(.DecimalPoint))
-            }
-        } else {
-            let end: u64 = lex.pos
-            return SpannedRawChunk {
-                v: .Normal(src_str[start..end].clone()),
-                span: Span.new(start, end),
-            }
-        }
+    let sp: Span = lex_number_span(src, mut lex)?
+    SpannedRawChunk {
+        v: .Normal(src_str[sp.start..sp.end].clone()),
+        span: sp,
     }
-
-    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
 }
 
 /// Parses one element of a `#`-concatenated field expression.

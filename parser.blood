@@ -1,6 +1,161 @@
-/// BibTeX / BibLaTeX field content parser, macro expander (`@string` & built-in months),
-/// and top-level `Bibliography` construction with `crossref` / `xdata` resolution.
+/// BibTeX / BibLaTeX SIMD field content parser, single-pass streaming bibliography parser,
+/// macro expander (`@string` & built-in months), and `crossref` / `xdata` resolution.
 namespace biblatex
+
+/// Exact zero-false-positive nibble-LUT stop tables for normal BibTeX content scanning:
+/// matches `\t`, `\n`, `\f`, `\r`, `$`, `'`, `\`, `` ` ``, `{`, `}`, `~`.
+/// Isolated single hyphens (`-`) are skipped; `--` / `---` and `"  "` are caught in SIMD.
+priv const CONTENT_NORM_LO: [u8; 16] = [8u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 2u8, 0u8, 1u8, 1u8, 16u8, 5u8, 17u8, 16u8, 0u8]
+priv const CONTENT_NORM_HI: [u8; 16] = [1u8, 0u8, 2u8, 0u8, 0u8, 4u8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+/// Exact zero-false-positive nibble-LUT stop tables for verbatim field (`url`, `doi`, `file`) scanning:
+/// matches `\t`, `\n`, `\f`, `\r`, `\`, `{`, `}`.
+priv const CONTENT_VERB_LO: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 4u8, 3u8, 5u8, 0u8, 0u8]
+priv const CONTENT_VERB_HI: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+/// Single-load 256-byte LUT for `< 16`-byte scalar tail of `find_content_stop_{norm,verb}`:
+/// bit 0 (1): norm special (`\t`,`\n`,`\f`,`\r`,`$`,`'`,`\`,`` ` ``,`{`,`}`,`~`),
+/// bit 1 (2): verb special (`\t`,`\n`,`\f`,`\r`,`\`,`{`,`}`).
+priv const CONT_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 3u8, 0u8, 3u8, 3u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 3u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// 16-byte SIMD scanner for normal BibTeX content (`!verb_field`).
+/// Skips plain ASCII, UTF-8, isolated single spaces, AND isolated single hyphens (`-`) at 16 bytes/step,
+/// stopping only on TeX specials (`\`, `$`, `{`, `}`, `` ` ``, `'`, `~`), non-space ASCII whitespace,
+/// double-spaces (`"  "` / `" \n"`), or double/triple hyphens (`"--"` / `"---"`).
+@inline
+@overflow(wrap)
+priv fn find_content_stop_norm(bytes: [u8], from: u64, to: u64) -> u64 {
+    let p: u64 = from
+    let prev_sp: u32 = 0u32
+    let prev_dash: u32 = 0u32
+    if to - p >= 16u64 {
+        let lo_tbl: simd<u8, 16> = std.simd.u8x16.from_array(CONTENT_NORM_LO)
+        let hi_tbl: simd<u8, 16> = std.simd.u8x16.from_array(CONTENT_NORM_HI)
+        let limit: u64 = to - 16u64
+        while p <= limit {
+            let v: simd<u8, 16> = std.simd.u8x16.load(bytes, p)
+            let lo: simd<u8, 16> = std.simd.u8x16.swizzle(lo_tbl, v & 0x0fu8)
+            let hi: simd<u8, 16> = std.simd.u8x16.swizzle(hi_tbl, (v >> 4u8) & 0x0fu8)
+            let spec_m: u32 = ((lo & hi) != 0u8).bitmask()
+            let sp_m: u32 = (v == 32u8).bitmask()
+            let dbl_sp: u32 = sp_m & ((sp_m << 1u32) | prev_sp)
+            let dash_m: u32 = (v == 45u8).bitmask()
+            let dbl_dash: u32 = dash_m & ((dash_m << 1u32) | prev_dash)
+            let hit_m: u32 = spec_m | dbl_sp | dbl_dash
+            if hit_m != 0u32 {
+                let idx: u64 = p + hit_m.trailing_zeros().to_u64()
+                if idx > from {
+                    let b: u8 = bytes[idx]
+                    let prev_b: u8 = bytes[idx - 1u64]
+                    if (b == 45u8 && prev_b == 45u8)
+                        || (prev_b == 32u8 && (LEX_CLASS[b.to_u64()] & 1u8) != 0u8)
+                    {
+                        return idx - 1u64
+                    }
+                }
+                return idx
+            }
+            prev_sp = sp_m >> 15u32
+            prev_dash = dash_m >> 15u32
+            p += 16u64
+        }
+    }
+    while p < to {
+        let b: u8 = bytes[p]
+        if (CONT_LUT[b.to_u64()] & 1u8) != 0u8 {
+            if prev_sp != 0u32 && (LEX_CLASS[b.to_u64()] & 1u8) != 0u8 {
+                return p - 1u64
+            }
+            return p
+        }
+        if b == 32u8 {
+            if prev_sp != 0u32 {
+                return p - 1u64
+            }
+            prev_sp = 1u32
+            prev_dash = 0u32
+        } else if b == 45u8 {
+            if prev_dash != 0u32 {
+                return p - 1u64
+            }
+            prev_dash = 1u32
+            prev_sp = 0u32
+        } else {
+            prev_sp = 0u32
+            prev_dash = 0u32
+        }
+        p += 1u64
+    }
+    to
+}
+
+/// 16-byte SIMD scanner for verbatim BibLaTeX fields (`url`, `doi`, `file`, `eprint`).
+/// Stops only on `\`, `{`, `}`, non-space ASCII whitespace, or consecutive spaces.
+@inline
+@overflow(wrap)
+priv fn find_content_stop_verb(bytes: [u8], from: u64, to: u64) -> u64 {
+    let p: u64 = from
+    let prev_sp: u32 = 0u32
+    if to - p >= 16u64 {
+        let lo_tbl: simd<u8, 16> = std.simd.u8x16.from_array(CONTENT_VERB_LO)
+        let hi_tbl: simd<u8, 16> = std.simd.u8x16.from_array(CONTENT_VERB_HI)
+        let limit: u64 = to - 16u64
+        while p <= limit {
+            let v: simd<u8, 16> = std.simd.u8x16.load(bytes, p)
+            let lo: simd<u8, 16> = std.simd.u8x16.swizzle(lo_tbl, v & 0x0fu8)
+            let hi: simd<u8, 16> = std.simd.u8x16.swizzle(hi_tbl, (v >> 4u8) & 0x0fu8)
+            let spec_m: u32 = ((lo & hi) != 0u8).bitmask()
+            let sp_m: u32 = (v == 32u8).bitmask()
+            let dbl_sp: u32 = sp_m & ((sp_m << 1u32) | prev_sp)
+            let hit_m: u32 = spec_m | dbl_sp
+            if hit_m != 0u32 {
+                let idx: u64 = p + hit_m.trailing_zeros().to_u64()
+                if idx > from && bytes[idx - 1u64] == 32u8 && (LEX_CLASS[bytes[idx].to_u64()] & 1u8) != 0u8 {
+                    return idx - 1u64
+                }
+                return idx
+            }
+            prev_sp = sp_m >> 15u32
+            p += 16u64
+        }
+    }
+    while p < to {
+        let b: u8 = bytes[p]
+        if (CONT_LUT[b.to_u64()] & 2u8) != 0u8 {
+            if prev_sp != 0u32 && (LEX_CLASS[b.to_u64()] & 1u8) != 0u8 {
+                return p - 1u64
+            }
+            return p
+        }
+        if b == 32u8 {
+            if prev_sp != 0u32 {
+                return p - 1u64
+            }
+            prev_sp = 1u32
+        } else {
+            prev_sp = 0u32
+        }
+        p += 1u64
+    }
+    to
+}
 
 /// Internal state for parsing a literal field slice into `Vec<SpannedChunk>`.
 priv struct ContentState {
@@ -15,6 +170,7 @@ priv struct ContentState {
 }
 
 /// Flushes `st.cur_buf` into `st.result` if non-empty, switching mode to match `new_depth`.
+@inline
 priv fn content_turnaround(mut st: ContentState, new_depth: u64, offset: u64) {
     if st.cur_buf.len() > 0u64 {
         let chunk: Chunk = if st.cur_is_verbatim {
@@ -30,17 +186,97 @@ priv fn content_turnaround(mut st: ContentState, new_depth: u64, offset: u64) {
 }
 
 /// Skips ASCII whitespace inside a content slice, returning true if at least one byte was skipped.
+@inline(always)
+@overflow(wrap)
 priv fn content_eat_ws(bytes: [u8], mut st: ContentState) -> bool {
     let n: u64 = bytes.len()
     let before: u64 = st.pos
-    while st.pos < n && std.text.is_ascii_space(bytes[st.pos]) {
-        st.pos += 1u64
+    let p: u64 = before
+    while p < n && (LEX_CLASS[bytes[p].to_u64()] & 1u8) != 0u8 {
+        p += 1u64
     }
-    st.pos > before
+    st.pos = p
+    p > before
 }
 
-/// Evaluates a `\...` escape or LaTeX command starting at `st.pos` (pointing at `\`).
-priv fn content_backslash(
+/// Evaluates a `\...` escape or LaTeX command starting at `st.pos` (pointing at `\`),
+/// appending directly into `st.cur_buf` with zero-allocation fast paths for common
+/// ASCII diacritics (`\"{o}`, `\'e`, `\c{c}`, `\~{a}`, `\v{s}`, `\^{e}`, etc.) and escapes.
+priv fn content_backslash_into(
+    full_src: [u8],
+    text: str,
+    bytes: [u8],
+    mut st: ContentState,
+    offset: u64,
+    rec_depth: u64,
+) fails { ParseError } {
+    let n: u64 = bytes.len()
+    let p0: u64 = st.pos
+    if p0 + 1u64 >= n {
+        st.pos = p0 + 1u64
+        fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
+    }
+
+    let b1: u8 = bytes[p0 + 1u64]
+    if b1 < 0x80u8 {
+        // Fast path 1: simple escapable ASCII punctuation (\{, \}, \\, \%, \&, \#, \$, \_, \:)
+        if b1 != 0x5eu8 && b1 != 0x7eu8 && is_escapable(b1.to_u32(), st.verb_field, true) {
+            st.pos = p0 + 2u64
+            st.cur_buf.push_byte(b1)
+            return ()
+        }
+        if st.verb_field {
+            st.pos = p0 + 1u64
+            st.cur_buf.push_byte(92u8)
+            return ()
+        }
+        if b1 == 0x20u8 {
+            st.pos = p0 + 2u64
+            st.cur_buf.push_byte(32u8)
+            return ()
+        }
+        // Fast path 2: common single-letter ASCII diacritics (`\"{o}`, `\c{c}`, `\~{a}`, `\'e`, `\"u`, etc.)
+        let comb: u32 = accent_combine_cp(b1)
+        if comb != 0u32 {
+            // Form A: `\cmd{<single ASCII letter>}` (e.g. `\"{o}`, `\c{c}`, `\~{a}`, `\^{e}`, `\v{s}`)
+            if p0 + 5u64 <= n && bytes[p0 + 2u64] == 123u8 && bytes[p0 + 4u64] == 125u8 {
+                let ch: u8 = bytes[p0 + 3u64]
+                if (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) {
+                    match compose_diacritic(ch.to_u32(), comb) {
+                        .Some(pre) => { st.cur_buf.push_scalar(pre) }
+                        .None => {
+                            st.cur_buf.push_byte(ch)
+                            st.cur_buf.push_scalar(comb)
+                        }
+                    }
+                    st.pos = p0 + 5u64
+                    return ()
+                }
+            }
+            // Form B: symbol accent followed directly by single ASCII letter (e.g. `\'e`, `\"u`, `\`e`, `\^o`)
+            if p0 + 3u64 <= n && is_single_char_cmd(b1.to_u32(), false) {
+                let ch: u8 = bytes[p0 + 2u64]
+                if (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) {
+                    match compose_diacritic(ch.to_u32(), comb) {
+                        .Some(pre) => { st.cur_buf.push_scalar(pre) }
+                        .None => {
+                            st.cur_buf.push_byte(ch)
+                            st.cur_buf.push_scalar(comb)
+                        }
+                    }
+                    st.pos = p0 + 3u64
+                    return ()
+                }
+            }
+        }
+    }
+
+    let expanded: str = content_backslash_slow(full_src, text, bytes, mut st, offset, rec_depth)?
+    st.cur_buf.push(expanded)
+}
+
+/// Full fallback LaTeX command/escape evaluator for arbitrary Unicode, nested arguments, and multi-char commands.
+priv fn content_backslash_slow(
     full_src: [u8],
     text: str,
     bytes: [u8],
@@ -49,7 +285,6 @@ priv fn content_backslash(
     rec_depth: u64,
 ) -> str fails { ParseError } {
     let n: u64 = bytes.len()
-    // Consume '\\'
     st.pos += 1u64
     if st.pos >= n {
         fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
@@ -66,7 +301,6 @@ priv fn content_backslash(
         return "\\"
     }
     if cp == 0x20u32 {
-        // TeX control space `\ `
         st.pos += d.len
         return " "
     }
@@ -82,8 +316,7 @@ priv fn content_backslash(
     st.pos += d.len
     if !is_single_char_cmd(cp, false) {
         while st.pos < n && is_id_continue_byte(bytes[st.pos]) {
-            let step: u64 = std.text.scalar_len(bytes[st.pos])
-            st.pos = if st.pos + step <= n { st.pos + step } else { n }
+            st.pos += 1u64
         }
     }
     let cmd: view str = text[cmd_start..st.pos]
@@ -111,18 +344,17 @@ priv fn content_backslash(
         let arg_start: u64 = st.pos
         let bdepth: u64 = 1u64
         while st.pos < n {
-            let b: u8 = bytes[st.pos]
-            if b == '{' {
-                bdepth += 1u64
-                if bdepth > st.max_depth {
-                    fail ParseError.at_pos(full_src, offset + st.pos, .MaxDepthExceeded)
-                }
-                st.pos += 1u64
-            } else if b == '}' {
+            let hit: u64 = std.bytes.find_byte3(bytes, st.pos, n, 125u8, 123u8, 92u8)
+            if hit >= n {
+                st.pos = n
+                fail ParseError.at_pos(full_src, offset + n, .UnexpectedEof)
+            }
+            let b: u8 = bytes[hit]
+            if b == 125u8 {
                 bdepth -= 1u64
                 if bdepth == 0u64 {
-                    let arg_end: u64 = st.pos
-                    st.pos += 1u64
+                    let arg_end: u64 = hit
+                    st.pos = hit + 1u64
                     let inner_chunks: Vec<SpannedChunk> = parse_content_inner(
                         full_src,
                         "",
@@ -133,16 +365,25 @@ priv fn content_backslash(
                     )?
                     return execute_latex_command(cmd, .Some(format_verbatim(inner_chunks)))
                 }
-                st.pos += 1u64
-            } else if b == '\\' {
-                st.pos += 1u64
-                if st.pos < n {
-                    let step: u64 = std.text.scalar_len(bytes[st.pos])
-                    st.pos = if st.pos + step <= n { st.pos + step } else { n }
+                st.pos = hit + 1u64
+            } else if b == 123u8 {
+                bdepth += 1u64
+                if bdepth > st.max_depth {
+                    st.pos = hit
+                    fail ParseError.at_pos(full_src, offset + hit, .MaxDepthExceeded)
                 }
+                st.pos = hit + 1u64
             } else {
-                let step: u64 = std.text.scalar_len(b)
-                st.pos = if st.pos + step <= n { st.pos + step } else { n }
+                st.pos = hit + 1u64
+                if st.pos < n {
+                    let nb: u8 = bytes[st.pos]
+                    if nb < 0x80u8 {
+                        st.pos += 1u64
+                    } else {
+                        let step: u64 = std.text.scalar_len(nb)
+                        st.pos = if st.pos + step <= n { st.pos + step } else { n }
+                    }
+                }
             }
         }
         fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
@@ -162,17 +403,13 @@ priv fn content_math(
     offset: u64,
 ) -> SpannedChunk fails { ParseError } {
     let n: u64 = bytes.len()
-    st.pos += 1u64
-    let m_start: u64 = st.pos
-    while st.pos < n && bytes[st.pos] != '$' {
-        let step: u64 = std.text.scalar_len(bytes[st.pos])
-        st.pos = if st.pos + step <= n { st.pos + step } else { n }
+    let m_start: u64 = st.pos + 1u64
+    let m_end: u64 = std.bytes.find_byte(bytes, m_start, n, 36u8)
+    if m_end >= n {
+        st.pos = n
+        fail ParseError.at_pos(full_src, offset + n, .UnexpectedEof)
     }
-    if st.pos >= n {
-        fail ParseError.at_pos(full_src, offset + st.pos, .UnexpectedEof)
-    }
-    let m_end: u64 = st.pos
-    st.pos += 1u64
+    st.pos = m_end + 1u64
     st.start = st.pos
     SpannedChunk.new(
         Chunk.Math(text[m_start..m_end].clone()),
@@ -180,38 +417,69 @@ priv fn content_math(
     )
 }
 
-/// Parses a literal field string `text` into decoded `Vec<SpannedChunk>`.
-priv fn parse_content_inner(
+/// Parses a literal field string `text` into decoded `Vec<SpannedChunk>` starting from a
+/// pre-scanned `first_hit` offset (bytes `0..first_hit` are already verified clean).
+priv fn parse_content_with_verb_from(
     full_src: [u8],
-    field_key: str,
+    verb_field: bool,
     text: str,
     offset: u64,
     max_depth: u64,
     rec_depth: u64,
+    first_hit: u64,
 ) -> Vec<SpannedChunk> fails { ParseError } {
     let bytes: [u8] = text
     let n: u64 = bytes.len()
+    if n == 0u64 {
+        return [SpannedChunk.new(Chunk.Normal(""), Span.new(offset, offset))]
+    }
+    if first_hit >= n {
+        return [SpannedChunk.new(Chunk.Normal(text.clone()), Span.new(offset, offset + n))]
+    }
+
     let st: ContentState = ContentState {
         pos: 0u64,
         start: 0u64,
         depth: 0u64,
-        verb_field: is_verbatim_field(field_key),
+        verb_field,
         max_depth,
         cur_is_verbatim: false,
         cur_buf: "",
-        result: Vec.new<SpannedChunk>(),
+        result: Vec.with_capacity<SpannedChunk>(8u64),
     }
 
+    let hit: u64 = first_hit
     while st.pos < n {
+        if hit > st.pos {
+            // Fast zero-copy flush when a pure run immediately hits `{`, `}`, or `$` with an empty buffer.
+            let next_b: u8 = if hit < n { bytes[hit] } else { 0u8 }
+            if st.cur_buf.len() == 0u64
+                && (hit == n || next_b == 123u8 || next_b == 125u8 || (next_b == 36u8 && !verb_field))
+            {
+                let piece: str = text[st.pos..hit].clone()
+                let chunk: Chunk = if st.cur_is_verbatim {
+                    Chunk.Verbatim(move piece)
+                } else {
+                    Chunk.Normal(move piece)
+                }
+                st.result.push(SpannedChunk.new(move chunk, Span.new(offset + st.start, offset + hit)))
+                st.pos = hit
+                if hit >= n {
+                    break
+                }
+            } else {
+                st.cur_buf.push(text[st.pos..hit])
+                st.pos = hit
+                if hit >= n {
+                    break
+                }
+            }
+        }
+
         let b: u8 = bytes[st.pos]
-        if b == '\\' {
-            let expanded: str = content_backslash(full_src, text, bytes, mut st, offset, rec_depth)?
-            st.cur_buf.push(expanded)
-        } else if b == '$' && !st.verb_field {
-            content_turnaround(mut st, st.depth, offset)
-            let math_sc: SpannedChunk = content_math(full_src, text, bytes, mut st, offset)?
-            st.result.push(move math_sc)
-        } else if b == '{' {
+        if b == 92u8 {
+            content_backslash_into(full_src, text, bytes, mut st, offset, rec_depth)?
+        } else if b == 123u8 {
             st.depth += 1u64
             if st.depth > st.max_depth {
                 fail ParseError.at_pos(full_src, offset + st.pos, .MaxDepthExceeded)
@@ -219,7 +487,7 @@ priv fn parse_content_inner(
             content_turnaround(mut st, st.depth, offset)
             st.pos += 1u64
             st.start = st.pos
-        } else if b == '}' {
+        } else if b == 125u8 {
             if st.depth == 0u64 {
                 let err_pos: u64 = offset + st.pos
                 fail ParseError.at_span(full_src, Span.new(err_pos, err_pos + 1u64), .Unexpected(.ClosingBrace))
@@ -228,30 +496,48 @@ priv fn parse_content_inner(
             content_turnaround(mut st, st.depth, offset)
             st.pos += 1u64
             st.start = st.pos
-        } else if b == '-' && !st.verb_field {
-            let count: u64 = 0u64
-            while st.pos < n && bytes[st.pos] == '-' && count < 3u64 {
-                count += 1u64
-                st.pos += 1u64
+        } else if b == 36u8 && !verb_field {
+            content_turnaround(mut st, st.depth, offset)
+            let math_sc: SpannedChunk = content_math(full_src, text, bytes, mut st, offset)?
+            st.result.push(move math_sc)
+        } else if b == 45u8 && !verb_field {
+            let p: u64 = st.pos
+            let count: u64 = 1u64
+            if p + 1u64 < n && bytes[p + 1u64] == 45u8 {
+                count = 2u64
+                if p + 2u64 < n && bytes[p + 2u64] == 45u8 {
+                    count = 3u64
+                }
             }
+            st.pos = p + count
             if count == 1u64 {
-                st.cur_buf.push_byte('-')
+                st.cur_buf.push_byte(45u8)
             } else if count == 2u64 {
                 st.cur_buf.push("–")
             } else {
                 st.cur_buf.push("—")
             }
-        } else if b == '`' && !st.verb_field && st.pos + 1u64 < n && bytes[st.pos + 1u64] == '`' {
-            st.cur_buf.push("“")
-            st.pos += 2u64
-        } else if b == '\'' && !st.verb_field && st.pos + 1u64 < n && bytes[st.pos + 1u64] == '\'' {
-            st.cur_buf.push("”")
-            st.pos += 2u64
-        } else if b == '~' && !st.verb_field {
+        } else if b == 96u8 && !verb_field {
+            if st.pos + 1u64 < n && bytes[st.pos + 1u64] == 96u8 {
+                st.cur_buf.push("“")
+                st.pos += 2u64
+            } else {
+                st.cur_buf.push_byte(96u8)
+                st.pos += 1u64
+            }
+        } else if b == 39u8 && !verb_field {
+            if st.pos + 1u64 < n && bytes[st.pos + 1u64] == 39u8 {
+                st.cur_buf.push("”")
+                st.pos += 2u64
+            } else {
+                st.cur_buf.push_byte(39u8)
+                st.pos += 1u64
+            }
+        } else if b == 126u8 && !verb_field {
             st.cur_buf.push("\u{00A0}")
             st.pos += 1u64
-        } else if std.text.is_ascii_space(b) {
-            st.cur_buf.push_byte(' ')
+        } else if (LEX_CLASS[b.to_u64()] & 1u8) != 0u8 {
+            st.cur_buf.push_byte(32u8)
             let _ = content_eat_ws(bytes, mut st)
         } else if b < 0x80u8 {
             st.cur_buf.push_byte(b)
@@ -260,6 +546,14 @@ priv fn parse_content_inner(
             let d: std.text.Decoded = std.text.decode_char(text, st.pos)
             std.text.push_char(mut st.cur_buf, d.c)
             st.pos += d.len
+        }
+
+        if st.pos < n {
+            hit = if verb_field {
+                find_content_stop_verb(bytes, st.pos, n)
+            } else {
+                find_content_stop_norm(bytes, st.pos, n)
+            }
         }
     }
 
@@ -275,10 +569,49 @@ priv fn parse_content_inner(
     st.result
 }
 
+/// Parses a literal field string `text` into decoded `Vec<SpannedChunk>` using SIMD run scanning.
+@inline
+priv fn parse_content_with_verb(
+    full_src: [u8],
+    verb_field: bool,
+    text: str,
+    offset: u64,
+    max_depth: u64,
+    rec_depth: u64,
+) -> Vec<SpannedChunk> fails { ParseError } {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return [SpannedChunk.new(Chunk.Normal(""), Span.new(offset, offset))]
+    }
+    let first_hit: u64 = if verb_field {
+        find_content_stop_verb(bytes, 0u64, n)
+    } else {
+        find_content_stop_norm(bytes, 0u64, n)
+    }
+    if first_hit == n {
+        return [SpannedChunk.new(Chunk.Normal(text.clone()), Span.new(offset, offset + n))]
+    }
+    parse_content_with_verb_from(full_src, verb_field, text, offset, max_depth, rec_depth, first_hit)?
+}
+
+/// Parses a literal field string `text` into decoded `Vec<SpannedChunk>`.
+@inline
+priv fn parse_content_inner(
+    full_src: [u8],
+    field_key: str,
+    text: str,
+    offset: u64,
+    max_depth: u64,
+    rec_depth: u64,
+) -> Vec<SpannedChunk> fails { ParseError } {
+    parse_content_with_verb(full_src, is_verbatim_field(field_key), text, offset, max_depth, rec_depth)?
+}
+
 /// Decodes a standalone LaTeX string into plain Unicode text (convenience helper).
 pub fn decode_latex(src: str) -> str fails { ParseError } {
     let bytes: [u8] = src
-    let chunks: Vec<SpannedChunk> = parse_content_inner(bytes, "", src, 0u64, MAX_DEPTH, 0u64)?
+    let chunks: Vec<SpannedChunk> = parse_content_with_verb(bytes, false, src, 0u64, MAX_DEPTH, 0u64)?
     format_verbatim(chunks)
 }
 
@@ -292,6 +625,13 @@ priv fn resolve_raw_field(
     mut expanding: Vec<str>,
     max_depth: u64,
 ) -> Vec<SpannedChunk> fails { ParseError } {
+    let verb: bool = is_verbatim_field(field_key)
+    let rlen: u64 = raw_field.chunks.len()
+    if rlen == 1u64 {
+        if raw_field.chunks[0u64].v is .Normal(s) {
+            return parse_content_with_verb(full_src, verb, s, raw_field.chunks[0u64].span.start, max_depth, 0u64)?
+        }
+    }
     let chunks: Vec<SpannedChunk> = Vec.new<SpannedChunk>()
 
     for rc in raw_field.chunks {
@@ -337,9 +677,9 @@ priv fn resolve_raw_field(
                 }
             }
             .Normal(s) => {
-                let sub: Vec<SpannedChunk> = parse_content_inner(
+                let sub: Vec<SpannedChunk> = parse_content_with_verb(
                     full_src,
-                    field_key,
+                    verb,
                     s,
                     rc.span.start,
                     max_depth,
@@ -363,7 +703,7 @@ pub fn bibliography_from_raw(
     sip_key: std.crypto.SipKey,
     max_depth: u64,
 ) -> Bibliography fails { ParseError } {
-    let bib: Bibliography = Bibliography.with_sip_key(sip_key)
+    let bib: Bibliography = bibliography_with_key_and_cap(sip_key, raw.entries.len())
     let abbr_map: std.SecureMap<str, RawField> = std.SecureMap.with_key<str, RawField>(sip_key)
 
     // Register @string abbreviations (case-insensitive keys; later definitions override earlier ones).
@@ -409,7 +749,11 @@ pub fn bibliography_from_raw(
         if bib.contains(raw_entry.key) {
             fail ParseError.at_span(full_src, raw_entry.span, .DuplicateKey(raw_entry.key.clone()))
         }
-        let entry: Entry = Entry.new(raw_entry.key, EntryType.parse(raw_entry.kind))
+        let entry: Entry = Entry {
+            key: raw_entry.key.clone(),
+            entry_type: EntryType.parse(raw_entry.kind),
+            fields: Vec.with_capacity<FieldEntry>(raw_entry.fields.len()),
+        }
         for pair in raw_entry.fields {
             let field_key: str = normalize_field_key(pair.key)
             let parsed_chunks: Vec<SpannedChunk> = resolve_raw_field(
@@ -431,18 +775,383 @@ pub fn bibliography_from_raw(
     bib
 }
 
+// --- Direct Single-Pass Streaming Parser (zero intermediate RawBibliography AST) ---
+
+/// Pre-expanded `@string` macro entry cached during single-pass streaming parse.
+priv struct DirectMacro {
+    priv lower_key: str,
+    priv chunks: Vec<SpannedChunk>,
+}
+
+/// Finds a macro by ASCII case-insensitive name in a small linear table (capped at 64 entries).
+@inline
+@overflow(wrap)
+priv fn find_direct_macro(macros: [DirectMacro], name: str) -> Option<u64> {
+    let nb: [u8] = name
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return .None
+    }
+    let c0: u8 = nb[0u64] | 0x20u8
+    let mlen: u64 = macros.len()
+    let i: u64 = 0u64
+    while i < mlen {
+        let mk: view str = macros[i].lower_key
+        let mkb: [u8] = mk
+        if mkb.len() == nlen && (mkb[0u64] | 0x20u8) == c0 {
+            if std.bytes.eq_ignore_ascii_case(mkb, 0u64, nlen, name) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Streams one `#`-concatenated field expression directly into decoded `Vec<SpannedChunk>`.
+/// Returns `.None` to trigger exact 2-pass fallback on forward/unknown macros or macro-in-verbatim-field.
+priv fn parse_direct_field_value(
+    src_str: str,
+    src: [u8],
+    mut lex: Lexer,
+    verb_field: bool,
+    macros: [DirectMacro],
+) -> Option<Vec<SpannedChunk>> fails { ParseError } {
+    let n: u64 = src.len()
+    if lex.pos >= n {
+        fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    }
+
+    // Parse first element directly.
+    let b0: u8 = src[lex.pos]
+    let first_chunks: Vec<SpannedChunk> = if b0 == 123u8 {
+        // Fused single-pass lex + decode for `{...}` fields:
+        // ONE SIMD scan finds the closing `}` AND proves zero TeX specials/collapsible ws.
+        let start: u64 = lex.pos + 1u64
+        let first_hit: u64 = if verb_field {
+            find_content_stop_verb(src, start, n)
+        } else {
+            find_content_stop_norm(src, start, n)
+        }
+        if first_hit < n && src[first_hit] == 125u8 {
+            lex.pos = first_hit + 1u64
+            [SpannedChunk.new(Chunk.Normal(src_str[start..first_hit].clone()), Span.new(start, first_hit))]
+        } else {
+            let sp: Span = lex_braced_span_from(src, mut lex, start, first_hit)?
+            let rel_hit: u64 = if first_hit < sp.end { first_hit - start } else { sp.end - start }
+            parse_content_with_verb_from(src, verb_field, src_str[sp.start..sp.end], sp.start, lex.max_depth, 0u64, rel_hit)?
+        }
+    } else if b0 == 34u8 {
+        let sp: Span = lex_quoted_span(src, mut lex)?
+        parse_content_with_verb(src, verb_field, src_str[sp.start..sp.end], sp.start, lex.max_depth, 0u64)?
+    } else if (b0 - 48u8) <= 9u8 {
+        let sp: Span = lex_number_span(src, mut lex)?
+        [SpannedChunk.new(Chunk.Normal(src_str[sp.start..sp.end].clone()), sp)]
+    } else if is_id_start_byte(b0) {
+        let sp: Span = lex_ident_span(src, mut lex)?
+        let abbr: view str = src_str[sp.start..sp.end]
+        match find_direct_macro(macros, abbr) {
+            .Some(mi) => {
+                if verb_field {
+                    return .None
+                }
+                macros[mi].chunks.clone()
+            }
+            .None => match month_for_abbr(abbr) {
+                .Some((month_name, _)) => [SpannedChunk.new(Chunk.Normal(month_name.clone()), sp)],
+                .None => return .None,
+            },
+        }
+    } else {
+        fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+    }
+
+    skip_ws_and_comments(src, mut lex)
+    if lex.pos >= n || src[lex.pos] != 35u8 {
+        return .Some(move first_chunks)
+    }
+
+    // Multi-element `#` concatenation.
+    let chunks: Vec<SpannedChunk> = move first_chunks
+    while lex.pos < n && src[lex.pos] == 35u8 {
+        lex.pos += 1u64
+        skip_ws_and_comments(src, mut lex)
+        if lex.pos >= n {
+            fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+        }
+        let b: u8 = src[lex.pos]
+        if b == 123u8 {
+            let sp: Span = lex_braced_span(src, mut lex)?
+            let sub: Vec<SpannedChunk> = parse_content_with_verb(src, verb_field, src_str[sp.start..sp.end], sp.start, lex.max_depth, 0u64)?
+            for sc in move sub { chunks.push(move sc) }
+        } else if b == 34u8 {
+            let sp: Span = lex_quoted_span(src, mut lex)?
+            let sub: Vec<SpannedChunk> = parse_content_with_verb(src, verb_field, src_str[sp.start..sp.end], sp.start, lex.max_depth, 0u64)?
+            for sc in move sub { chunks.push(move sc) }
+        } else if (b - 48u8) <= 9u8 {
+            let sp: Span = lex_number_span(src, mut lex)?
+            chunks.push(SpannedChunk.new(Chunk.Normal(src_str[sp.start..sp.end].clone()), sp))
+        } else if is_id_start_byte(b) {
+            let sp: Span = lex_ident_span(src, mut lex)?
+            let abbr: view str = src_str[sp.start..sp.end]
+            match find_direct_macro(macros, abbr) {
+                .Some(mi) => {
+                    if verb_field {
+                        return .None
+                    }
+                    for sc in macros[mi].chunks {
+                        chunks.push(sc.clone())
+                    }
+                }
+                .None => match month_for_abbr(abbr) {
+                    .Some((month_name, _)) => chunks.push(SpannedChunk.new(Chunk.Normal(month_name.clone()), sp)),
+                    .None => return .None,
+                },
+            }
+        } else {
+            fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+        }
+        skip_ws_and_comments(src, mut lex)
+    }
+
+    flatten_chunks(mut chunks)
+    .Some(move chunks)
+}
+
+/// Inserts a normalized lowercase `field_key` into `entry.fields` without re-normalizing.
+@inline
+priv fn entry_set_normalized(mut entry: Entry, move field_key: str, move chunks: Vec<SpannedChunk>) {
+    let n: u64 = entry.fields.len()
+    let i: u64 = 0u64
+    while i < n {
+        if entry.fields[i].key == field_key {
+            entry.fields[i].chunks = move chunks
+            return ()
+        }
+        i += 1u64
+    }
+    entry.fields.push(FieldEntry { key: field_key, chunks })
+}
+
+/// Single-pass streaming BibTeX / BibLaTeX parser.
+/// Eliminates the intermediate `RawBibliography` AST allocation and redundant passes.
+/// Returns `.None` if an uncommon pattern (forward/redefined/late `@string`, >64 macros, or
+/// macro inside a verbatim field) requires the full 2-pass `bibliography_from_raw` path.
+priv fn parse_bibliography_direct(
+    src_str: str,
+    sip_key: std.crypto.SipKey,
+    max_depth: u64,
+) -> Option<Bibliography> fails { ParseError } {
+    let src: [u8] = src_str
+    let n: u64 = src.len()
+    let start_pos: u64 = if n >= 3u64 && src[0u64] == 0xefu8 && src[1u64] == 0xbbu8 && src[2u64] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let lex: Lexer = Lexer { pos: start_pos, max_depth }
+    let est_entries: u64 = (n / 512u64) + 16u64
+    let bib: Bibliography = bibliography_with_key_and_cap(sip_key, est_entries)
+    let macros: Vec<DirectMacro> = Vec.with_capacity<DirectMacro>(16u64)
+    let has_crossref_or_xdata: bool = false
+
+    while lex.pos < n {
+        // SIMD scan directly to next `@` or `%` (skipping whitespace & free text in bulk).
+        let hit: u64 = std.bytes.find_byte2(src, lex.pos, n, 64u8, 37u8)
+        if hit >= n {
+            break
+        }
+        if src[hit] == 37u8 {
+            lex.pos = std.bytes.find_byte(src, hit + 1u64, n, 10u8)
+            continue
+        }
+
+        let entry_start: u64 = hit
+        lex.pos = hit + 1u64
+        let kind_span: Span = lex_ident_span(src, mut lex)?
+        skip_ws_and_comments(src, mut lex)
+
+        if lex.pos >= n {
+            fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+        }
+        let open_b: u8 = src[lex.pos]
+        let close_delim: u8 = if open_b == 123u8 {
+            125u8
+        } else if open_b == 40u8 {
+            41u8
+        } else {
+            fail ParseError.at_pos(src, lex.pos, .Expected(.OpeningBrace))
+        }
+        let close_tok: TokenKind = if close_delim == 125u8 { .ClosingBrace } else { .ClosingParen }
+        lex.pos += 1u64
+        skip_ws_and_comments(src, mut lex)
+
+        let klen: u64 = kind_span.end - kind_span.start
+        if klen == 6u64 && std.bytes.eq_ignore_ascii_case(src, kind_span.start, kind_span.end, "string") {
+            if !bib.entries.is_empty() {
+                return .None
+            }
+            while lex.pos < n {
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n {
+                    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+                }
+                if src[lex.pos] == close_delim {
+                    break
+                }
+                let mk_span: Span = lex_ident_span(src, mut lex)?
+                let mk_raw: view str = src_str[mk_span.start..mk_span.end]
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n || src[lex.pos] != 61u8 {
+                    fail ParseError.at_pos(src, lex.pos, .Expected(.Equals))
+                }
+                lex.pos += 1u64
+                skip_ws_and_comments(src, mut lex)
+                let val_chunks: Vec<SpannedChunk> = match parse_direct_field_value(src_str, src, mut lex, false, macros.view_of())? {
+                    .Some(cs) => cs,
+                    .None => return .None,
+                }
+                if macros.len() >= 64u64 || find_direct_macro(macros.view_of(), mk_raw).is_some() {
+                    return .None
+                }
+                let lower_mk: str = ascii_lower_range(src_str, src, mk_span.start, mk_span.end)
+                bib.strings.push((mk_raw.to_owned(), format_verbatim(val_chunks.view_of())))
+                macros.push(DirectMacro { lower_key: lower_mk, chunks: val_chunks })
+
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n {
+                    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+                }
+                if src[lex.pos] == 44u8 {
+                    lex.pos += 1u64
+                    skip_ws_and_comments(src, mut lex)
+                } else if src[lex.pos] == close_delim {
+                    break
+                } else {
+                    fail ParseError.at_pos(src, lex.pos, .Expected(.Comma))
+                }
+            }
+        } else if klen == 8u64 && std.bytes.eq_ignore_ascii_case(src, kind_span.start, kind_span.end, "preamble") {
+            let pre_chunks: Vec<SpannedChunk> = match parse_direct_field_value(src_str, src, mut lex, false, macros.view_of())? {
+                .Some(cs) => cs,
+                .None => return .None,
+            }
+            bib.preamble.push(format_verbatim(pre_chunks.view_of()))
+        } else if klen == 7u64 && std.bytes.eq_ignore_ascii_case(src, kind_span.start, kind_span.end, "comment") {
+            lex.pos = std.bytes.find_byte(src, lex.pos, n, close_delim)
+        } else {
+            let key_span: Span = lex_key_span(src, mut lex, close_delim)
+            let key_view: view str = src_str[key_span.start..key_span.end]
+            skip_ws_and_comments(src, mut lex)
+            if lex.pos >= n || src[lex.pos] != 44u8 {
+                fail ParseError.at_pos(src, lex.pos, .Expected(.Comma))
+            }
+            lex.pos += 1u64
+            skip_ws_and_comments(src, mut lex)
+
+            let entry: Entry = Entry {
+                key: key_view.to_owned(),
+                entry_type: parse_entry_type_bytes(src_str, src, kind_span.start, kind_span.end),
+                fields: Vec.with_capacity<FieldEntry>(12u64),
+            }
+            let has_ids: bool = false
+            let seen_mask: u64 = 0u64
+
+            while lex.pos < n {
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n {
+                    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+                }
+                if src[lex.pos] == close_delim {
+                    break
+                }
+                let fk_span: Span = lex_ident_span(src, mut lex)?
+                let (field_key, fbit): (str, u64) = normalize_field_key_with_bit(src_str, src, fk_span.start, fk_span.end)
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n || src[lex.pos] != 61u8 {
+                    fail ParseError.at_pos(src, lex.pos, .Expected(.Equals))
+                }
+                lex.pos += 1u64
+                skip_ws_and_comments(src, mut lex)
+
+                let verb: bool = is_verbatim_field(field_key)
+                let parsed_chunks: Vec<SpannedChunk> = match parse_direct_field_value(src_str, src, mut lex, verb, macros.view_of())? {
+                    .Some(cs) => cs,
+                    .None => return .None,
+                }
+                if fbit == (1u64 << 3u64) {
+                    has_ids = true
+                } else if fbit == (1u64 << 15u64) || fbit == (1u64 << 44u64) {
+                    has_crossref_or_xdata = true
+                }
+                if fbit != 0u64 && (seen_mask & fbit) == 0u64 {
+                    seen_mask = seen_mask | fbit
+                    entry.fields.push(FieldEntry { key: field_key, chunks: parsed_chunks })
+                } else {
+                    entry_set_normalized(mut entry, move field_key, move parsed_chunks)
+                }
+
+                skip_ws_and_comments(src, mut lex)
+                if lex.pos >= n {
+                    fail ParseError.at_pos(src, lex.pos, .UnexpectedEof)
+                }
+                if src[lex.pos] == 44u8 {
+                    lex.pos += 1u64
+                    skip_ws_and_comments(src, mut lex)
+                } else if src[lex.pos] == close_delim {
+                    break
+                } else {
+                    fail ParseError.at_pos(src, lex.pos, .Expected(.Comma))
+                }
+            }
+
+            let entry_end: u64 = lex.pos
+            if bib.keys_index.index_of_str_opt(entry.key).is_some() {
+                fail ParseError.at_span(src, Span.new(entry_start, entry_end), .DuplicateKey(entry.key.clone()))
+            }
+            let idx: u64 = bib.entries.len()
+            bib.keys_index.insert(entry.key.clone(), idx)
+            if has_ids {
+                let aliases: Vec<str> = entry.ids()
+                for alias in aliases {
+                    if alias.len() > 0u64 {
+                        bib.keys_index.insert(alias.clone(), idx)
+                    }
+                }
+            }
+            bib.entries.push(move entry)
+        }
+
+        skip_ws_and_comments(src, mut lex)
+        if lex.pos >= n || src[lex.pos] != close_delim {
+            fail ParseError.at_pos(src, lex.pos, .Expected(close_tok))
+        }
+        lex.pos += 1u64
+    }
+
+    if has_crossref_or_xdata {
+        resolve_all_crossrefs(src, mut bib, max_depth)?
+    }
+
+    .Some(bib)
+}
+
 /// Parses a BibTeX / BibLaTeX UTF-8 string into a `Bibliography`.
 pub fn parse_bibliography(src: str) -> Bibliography fails { ParseError } {
-    let raw: RawBibliography = parse_raw_with_depth(src, MAX_DEPTH)?
-    let bytes: [u8] = src
-    bibliography_from_raw(bytes, raw, default_sip_key(), MAX_DEPTH)?
+    parse_bibliography_with_depth(src, MAX_DEPTH)?
 }
 
 /// Parses a BibTeX / BibLaTeX string with a custom maximum nesting depth.
 pub fn parse_bibliography_with_depth(src: str, max_depth: u64) -> Bibliography fails { ParseError } {
-    let raw: RawBibliography = parse_raw_with_depth(src, max_depth)?
-    let bytes: [u8] = src
-    bibliography_from_raw(bytes, raw, default_sip_key(), max_depth)?
+    let sip_key: std.crypto.SipKey = default_sip_key()
+    match parse_bibliography_direct(src, sip_key, max_depth)? {
+        .Some(bib) => bib,
+        .None => {
+            let raw: RawBibliography = parse_raw_with_depth(src, max_depth)?
+            let bytes: [u8] = src
+            bibliography_from_raw(bytes, raw, sip_key, max_depth)?
+        }
+    }
 }
 
 /// Validates UTF-8 bytes and parses them into a `Bibliography`.

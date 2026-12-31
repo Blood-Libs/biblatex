@@ -2,6 +2,22 @@
 
 All notable changes to `Blood-Libs/biblatex` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Single-Pass Streaming Parser & Fused SIMD `{...}` Lex+Decode (`lexer.blood`, `parser.blood`):**
+  - Added `parse_bibliography_direct` streaming straight from UTF-8 bytes into `Bibliography` without building an intermediate `RawBibliography` AST (with automatic fallback to 2-pass `parse_raw` + `bibliography_from_raw` for forward/redefined/late `@string` macros or `>64` macros).
+  - Replaced byte-by-byte lexing with a 256-byte `LEX_CLASS` table, zero-alloc span scanners (`lex_ident_span`, `lex_key_span`, `lex_number_span`), SIMD `std.bytes.find_byte2` (`@`/`%`), `std.bytes.find_byte3` (`{`/`}`/`\`), and zero-false-positive SIMD `std.bytes.find_stop_nibble` for `"..."` strings.
+  - Added 16-byte SIMD `find_content_stop_{norm,verb}` (`std.simd.u8x16.swizzle` + adjacent-space & adjacent-hyphen `--` detection) fused directly with `{...}` lexing so plain fields (`abstract`, `keywords`, `doi`, `url`, `isbn`, `date`, `year`, `edition`) lex, validate, and decode in a single SIMD pass with zero intermediate buffers.
+  - Added zero-recursion ASCII diacritic fast paths in `content_backslash_into` (`\"{o}`, `\'e`, `\c{c}`, `\~{a}`, `\^{e}`, `\v{s}`, etc.) writing directly to the chunk buffer, plus O(1) length-1 fast dispatch in `execute_latex_command`.
+  - Pre-allocated `Bibliography.entries`/`keys_index` and `Entry.fields`, replaced duplicate-field scans during parsing with an O(1) `u64` standard-field bitmask (`normalize_field_key_with_bit`), and short-circuited `resolve_all_crossrefs` with zero clones when no entry defines `crossref`/`xdata`.
+- **O(1) Key/Type/Month Normalization & Zero-Clone Accessors (`types.blood`, `entry.blood`, `date.blood`):**
+  - Replaced linear `eq_ignore_ascii_case` chains in `normalize_field_key`, `EntryType.parse`, `month_for_abbr`, and `month_for_name` with O(1) length + leading-byte / packed `u32` dispatch.
+  - Fast-pathed `format_verbatim` (zero per-char UTF-8 decoding via `std.bytes.find_byte2` + bulk `push`), `flatten_chunks` (zero-alloc no-op check), ASCII `is_unicode_{ws,upper,lower}` and `trim_*`, length+byte0-filtered `Entry.find_field_idx`, and borrowed `Entry.require_text` (eliminating `Vec<SpannedChunk>` clones in `doi`, `url`, `isbn`, `issn`, `eprint`, `file`, `abstract_text`).
+- **Zero-Intermediate-Alloc Person & Date Fast Paths (`person.blood`, `date.blood`):**
+  - Added `parse_person_list_single_normal` parsing 0-, 1-, and 2-comma BibTeX names directly via byte-slice boundaries (no `split_token_lists_with_kw`, no `Vec<ChunkChar>`, no per-char Unicode case calls inside words, single-word surname fast path).
+  - Added zero-allocation straight-line `try_parse_iso_date_fast` (`YYYY`/`YYYY-MM`/`YYYY-MM-DD`) and `try_parse_three_fields_fast` (`year` + `month`).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

@@ -27,12 +27,33 @@ pub fn Entry.new(key: str, move entry_type: EntryType) -> Entry {
 }
 
 /// Finds the index of field `key` (ASCII case-insensitive) inside `e.fields`.
+@inline
+@overflow(wrap)
 priv fn Entry.find_field_idx(e: Entry, key: str) -> Option<u64> {
     let n: u64 = e.fields.len()
-    for i in 0u64..n {
-        if std.text.eq_ignore_ascii_case(e.fields[i].key, key) {
-            return .Some(i)
+    let kb: [u8] = key
+    let klen: u64 = kb.len()
+    if klen == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if e.fields[i].key.len() == 0u64 {
+                return .Some(i)
+            }
+            i += 1u64
         }
+        return .None
+    }
+    let k0: u8 = kb[0u64] | 0x20u8
+    let i: u64 = 0u64
+    while i < n {
+        let fk: view str = e.fields[i].key
+        let fkb: [u8] = fk
+        if fkb.len() == klen && (fkb[0u64] | 0x20u8) == k0 {
+            if fk == key || std.bytes.eq_ignore_ascii_case(fkb, 0u64, klen, key) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
     }
     .None
 }
@@ -311,8 +332,29 @@ pub fn Entry.annotation(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } 
 /// Gets `abstract` chunks.
 pub fn Entry.abstract_chunks(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("abstract")? }
 
+/// Helper: formats field `key` verbatim directly from its borrowed slice without cloning chunks.
+@inline
+priv fn Entry.require_text(e: Entry, key: str) -> str fails { RetrievalError } {
+    match e.get(key) {
+        .Some(c) => format_verbatim(c),
+        .None => fail .Missing(key.clone()),
+    }
+}
+
+/// Helper: formats `primary` or falls back to `alias` directly from borrowed slices.
+@inline
+priv fn Entry.require_text_alias(e: Entry, primary: str, alias: str) -> str fails { RetrievalError } {
+    match e.get(primary) {
+        .Some(c) => format_verbatim(c),
+        .None => match e.get(alias) {
+            .Some(c2) => format_verbatim(c2),
+            .None => fail .Missing(primary.clone()),
+        },
+    }
+}
+
 /// Gets `abstract` as plain text.
-pub fn Entry.abstract_text(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("abstract")?) }
+pub fn Entry.abstract_text(e: Entry) -> str fails { RetrievalError } { e.require_text("abstract")? }
 
 /// Gets `venue` chunks.
 pub fn Entry.venue(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("venue")? }
@@ -327,31 +369,31 @@ pub fn Entry.version(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e
 pub fn Entry.page_total(e: Entry) -> Vec<SpannedChunk> fails { RetrievalError } { e.require_chunks("pagetotal")? }
 
 /// Gets `isbn` as a string.
-pub fn Entry.isbn(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("isbn")?) }
+pub fn Entry.isbn(e: Entry) -> str fails { RetrievalError } { e.require_text("isbn")? }
 
 /// Gets `issn` as a string.
-pub fn Entry.issn(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("issn")?) }
+pub fn Entry.issn(e: Entry) -> str fails { RetrievalError } { e.require_text("issn")? }
 
 /// Gets `url` as a verbatim string.
-pub fn Entry.url(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("url")?) }
+pub fn Entry.url(e: Entry) -> str fails { RetrievalError } { e.require_text("url")? }
 
 /// Gets `doi` as a verbatim string.
-pub fn Entry.doi(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("doi")?) }
+pub fn Entry.doi(e: Entry) -> str fails { RetrievalError } { e.require_text("doi")? }
 
 /// Gets `eprint` as a verbatim string.
-pub fn Entry.eprint(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("eprint")?) }
+pub fn Entry.eprint(e: Entry) -> str fails { RetrievalError } { e.require_text("eprint")? }
 
 /// Gets `eprinttype` falling back to `archiveprefix`.
-pub fn Entry.eprint_type(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("eprinttype", "archiveprefix")?) }
+pub fn Entry.eprint_type(e: Entry) -> str fails { RetrievalError } { e.require_text_alias("eprinttype", "archiveprefix")? }
 
 /// Gets `eprintclass` falling back to `primaryclass`.
-pub fn Entry.eprint_class(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("eprintclass", "primaryclass")?) }
+pub fn Entry.eprint_class(e: Entry) -> str fails { RetrievalError } { e.require_text_alias("eprintclass", "primaryclass")? }
 
 /// Gets `file` falling back to `pdf`.
-pub fn Entry.file(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_alias("file", "pdf")?) }
+pub fn Entry.file(e: Entry) -> str fails { RetrievalError } { e.require_text_alias("file", "pdf")? }
 
 /// Gets `type` as a string.
-pub fn Entry.entry_type_field(e: Entry) -> str fails { RetrievalError } { format_verbatim(e.require_chunks("type")?) }
+pub fn Entry.entry_type_field(e: Entry) -> str fails { RetrievalError } { e.require_text("type")? }
 
 /// Gets `keywords` split on commas.
 pub fn Entry.keywords(e: Entry) -> Vec<str> fails { RetrievalError } {
@@ -689,6 +731,17 @@ pub fn Bibliography.with_sip_key(key: std.crypto.SipKey) -> Bibliography {
     Bibliography {
         entries: Vec.new<Entry>(),
         keys_index: std.SecureMap.with_key<str, u64>(key),
+        preamble: Vec.new<str>(),
+        strings: Vec.new<(str, str)>(),
+    }
+}
+
+/// Internal constructor pre-allocating `entries` and `keys_index` capacity.
+@inline
+priv fn bibliography_with_key_and_cap(key: std.crypto.SipKey, cap: u64) -> Bibliography {
+    Bibliography {
+        entries: Vec.with_capacity<Entry>(cap),
+        keys_index: std.SecureMap.with_key_and_capacity<str, u64>(key, cap),
         preamble: Vec.new<str>(),
         strings: Vec.new<(str, str)>(),
     }
@@ -1052,8 +1105,21 @@ priv fn resolve_entry_crossrefs(
 }
 
 /// Resolves all `crossref` and `xdata` links across every entry in `bib`.
+/// Fast-paths with zero clones when no entry defines `crossref` or `xdata`.
 pub fn resolve_all_crossrefs(full_src: [u8], mut bib: Bibliography, max_depth: u64) fails { ParseError } {
     let n: u64 = bib.entries.len()
+    let any_ref: bool = false
+    let ci: u64 = 0u64
+    while ci < n {
+        if bib.entries[ci].contains("crossref") || bib.entries[ci].contains("xdata") {
+            any_ref = true
+            break
+        }
+        ci += 1u64
+    }
+    if !any_ref {
+        return ()
+    }
     let resolved: Vec<Entry> = Vec.with_capacity<Entry>(n)
     let ancestors: Vec<str> = Vec.new<str>()
 

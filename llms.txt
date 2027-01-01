@@ -1,0 +1,30 @@
+# biblatex (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) BibTeX and BibLaTeX parser, macro expander, LaTeX-to-Unicode accent decoder, author parser, and formatter
+
+- Version: v0.2.0
+- Package name: biblatex
+- Install: `blood pkg add github:Blood-Libs/biblatex@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/biblatex
+- Docs: https://blood-libs.github.io/biblatex/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.127 ms vs Rust 0.647 ms (5.10x Rust/Blood)
+- WASM32: Blood 0.235 ms vs Rust 0.877 ms
+- Native ELF: Blood 430.4 KiB vs Rust 489.1 KiB (-12%)
+- Peak RSS: Blood 2472 KiB vs Rust 2960 KiB (-16%)
+
+## Modules (9 source files, 10220 LOC, 70 pub fn)
+- `date.blood` (1132 LOC, 3 pub fn, 5 pub types)
+- `entry.blood` (1133 LOC, 1 pub fn, 3 pub types)
+- `fields.blood` (391 LOC, 11 pub fn, 2 pub types)
+- `latex.blood` (889 LOC, 6 pub fn, 0 pub types)
+- `lexer.blood` (597 LOC, 6 pub fn, 7 pub types)
+- `parser.blood` (1165 LOC, 5 pub fn, 0 pub types)
+- `person.blood` (858 LOC, 6 pub fn, 2 pub types)
+- `serialize.blood` (569 LOC, 9 pub fn, 0 pub types)
+- `types.blood` (2051 LOC, 23 pub fn, 20 pub types)

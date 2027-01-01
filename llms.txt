@@ -28,3 +28,6 @@
 - `person.blood` (858 LOC, 6 pub fn, 2 pub types)
 - `serialize.blood` (569 LOC, 9 pub fn, 0 pub types)
 - `types.blood` (2051 LOC, 23 pub fn, 20 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
